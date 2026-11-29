@@ -445,9 +445,9 @@ function createMetadataBackedTrack(metadata, requester, driverId = "lavalink/v4/
         }
 
         const enginePrefixes = [
-            { prefix: "ytmsearch", label: "youtubeMusic" },
-            { prefix: "ytsearch", label: "youtube" },
-            { prefix: "scsearch", label: "soundcloud" },
+            { prefix: "ytmsearch", label: "youtubeMusic", source: "youtubeMusic" },
+            { prefix: "ytsearch", label: "youtube", source: "youtube" },
+            { prefix: "scsearch", label: "soundcloud", source: "soundcloud" },
         ];
 
         let bestMatch = null;
@@ -455,6 +455,9 @@ function createMetadataBackedTrack(metadata, requester, driverId = "lavalink/v4/
         let bestEngineLabel = null;
 
         for (const engine of enginePrefixes) {
+            if (engine.source === "soundcloud" && nodeSupportsSource(player.node, "soundcloud") === false) {
+                continue;
+            }
             const res = await player
                 .search(`directSearch=${engine.prefix}:${searchQuery}`, { requester: this.requester })
                 .catch(() => null);
@@ -683,6 +686,30 @@ async function fetchSpotifyViaOfficialApi(entityType, entityId) {
     return null;
 }
 
+function findSpotifyEntityInNextData(obj, depth = 0) {
+    if (!obj || typeof obj !== "object" || depth > 6) return null;
+    if (obj.entity && typeof obj.entity === "object" && (obj.entity.title || obj.entity.name || Array.isArray(obj.entity.trackList))) {
+        return obj.entity;
+    }
+    if ((obj.title || obj.name) && (Array.isArray(obj.trackList) || Array.isArray(obj.artists))) {
+        return obj;
+    }
+    for (const val of Object.values(obj)) {
+        if (val && typeof val === "object") {
+            const found = findSpotifyEntityInNextData(val, depth + 1);
+            if (found) return found;
+        }
+    }
+    return null;
+}
+
+function cleanSpotifyText(text) {
+    return String(text || "")
+        .replace(/\u00a0/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
 /**
  * Legal public Spotify Embed/oEmbed metadata fallback when SPOTIFY_CLIENT_ID/SECRET are not set.
  * Reads ONLY public track/playlist/album metadata (title, artist, duration, cover) — never audio.
@@ -697,18 +724,18 @@ async function fetchSpotifyViaPublicMetadata(entityType, entityId) {
             const nextDataMatch = /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/i.exec(html);
             if (nextDataMatch?.[1]) {
                 const parsed = JSON.parse(nextDataMatch[1]);
-                const entity = parsed?.props?.pageProps?.state?.data?.entity;
+                const entity = parsed?.props?.pageProps?.state?.data?.entity || findSpotifyEntityInNextData(parsed?.props?.pageProps);
                 if (entity) {
                     const cover = entity.visualIdentity?.image?.[0]?.url || entity.coverArt?.sources?.[0]?.url || null;
 
-                    const trackTitle = entity.title || entity.name;
+                    const trackTitle = cleanSpotifyText(entity.title || entity.name);
                     if (entityType === "track" && trackTitle) {
                         const artists = Array.isArray(entity.artists)
                             ? entity.artists
-                                  .map((a) => a?.name)
+                                  .map((a) => cleanSpotifyText(a?.name))
                                   .filter(Boolean)
                                   .join(", ")
-                            : entity.subtitle || "Unknown";
+                            : cleanSpotifyText(entity.subtitle) || "Unknown";
 
                         return {
                             type: "TRACK",
@@ -733,11 +760,12 @@ async function fetchSpotifyViaPublicMetadata(entityType, entityId) {
                             .map((item) => {
                                 const trackIdMatch = /spotify:track:([A-Za-z0-9]+)/i.exec(String(item?.uri || ""));
                                 const trackId = trackIdMatch?.[1] || item?.uid || entityId;
-                                if (!item?.title) return null;
+                                const title = cleanSpotifyText(item?.title);
+                                if (!title) return null;
                                 return {
                                     identifier: trackId,
-                                    title: item.title,
-                                    author: item.subtitle || "Unknown",
+                                    title,
+                                    author: cleanSpotifyText(item.subtitle) || "Unknown",
                                     duration: Number(item.duration || 0),
                                     uri: trackIdMatch ? `https://open.spotify.com/track/${trackId}` : canonicalUrl,
                                     artworkUrl: cover,
@@ -750,7 +778,7 @@ async function fetchSpotifyViaPublicMetadata(entityType, entityId) {
                         if (tracks.length > 0) {
                             return {
                                 type: "PLAYLIST",
-                                playlistName: entity.name || entity.title || `Spotify ${entityType}`,
+                                playlistName: cleanSpotifyText(entity.name || entity.title) || `Spotify ${entityType}`,
                                 tracks,
                             };
                         }
@@ -760,6 +788,62 @@ async function fetchSpotifyViaPublicMetadata(entityType, entityId) {
         }
     } catch (err) {
         Logger.debug(`[MusicSource] Public Spotify embed metadata lookup failed: ${err?.message || err}`);
+    }
+
+    // Fallback to public open.spotify.com page metadata (tracks in playlist/album meta tags)
+    if (entityType === "playlist" || entityType === "album") {
+        try {
+            const pageRes = await fetchWithTimeout(canonicalUrl);
+            if (pageRes.ok) {
+                const html = await pageRes.text();
+                const ogTitleMatch = /<meta\s+(?:property|name)="og:title"\s+content="([^"]+)"/i.exec(html);
+                const ogImageMatch = /<meta\s+(?:property|name)="og:image"\s+content="([^"]+)"/i.exec(html);
+                const songUrls = [];
+                const songRegex = /<meta\s+(?:property|name)="music:song"\s+content="(https:\/\/open\.spotify\.com\/track\/[A-Za-z0-9]+)"/gi;
+                let m;
+                while ((m = songRegex.exec(html)) !== null && songUrls.length < 40) {
+                    songUrls.push(m[1]);
+                }
+
+                if (songUrls.length > 0) {
+                    const cover = ogImageMatch?.[1] || null;
+                    const resolvedItems = await Promise.all(
+                        songUrls.slice(0, 25).map(async (songUrl) => {
+                            const idMatch = /\/track\/([A-Za-z0-9]+)/i.exec(songUrl);
+                            const id = idMatch?.[1] || songUrl;
+                            try {
+                                const oe = await fetchWithTimeout(`https://open.spotify.com/oembed?url=${encodeURIComponent(songUrl)}`, {}, 4000);
+                                if (!oe.ok) return null;
+                                const data = await oe.json();
+                                if (!data?.title) return null;
+                                return {
+                                    identifier: id,
+                                    title: cleanSpotifyText(data.title),
+                                    author: cleanSpotifyText(data.author_name) || "Unknown",
+                                    duration: 0,
+                                    uri: songUrl,
+                                    artworkUrl: data.thumbnail_url || cover,
+                                    isrc: null,
+                                    originalSource: "spotify",
+                                };
+                            } catch {
+                                return null;
+                            }
+                        }),
+                    );
+                    const tracks = resolvedItems.filter(Boolean);
+                    if (tracks.length > 0) {
+                        return {
+                            type: "PLAYLIST",
+                            playlistName: cleanSpotifyText(ogTitleMatch?.[1]) || `Spotify ${entityType}`,
+                            tracks,
+                        };
+                    }
+                }
+            }
+        } catch (err) {
+            Logger.debug(`[MusicSource] Public Spotify page fallback failed: ${err?.message || err}`);
+        }
     }
 
     // Fallback to Spotify's official public oEmbed endpoint for single tracks
@@ -775,8 +859,8 @@ async function fetchSpotifyViaPublicMetadata(entityType, entityId) {
                         tracks: [
                             {
                                 identifier: entityId,
-                                title: oembed.title,
-                                author: oembed.author_name || "",
+                                title: cleanSpotifyText(oembed.title),
+                                author: cleanSpotifyText(oembed.author_name) || "",
                                 duration: 0,
                                 uri: canonicalUrl,
                                 artworkUrl: oembed.thumbnail_url || null,
@@ -989,11 +1073,14 @@ async function smartSearch(client, rawInput, options = {}) {
 
     const activeNode = getAnyConnectedNode(client);
     if (!activeNode) {
+        const isDirectMode = client.config?.lavalinkEnabled === false;
         return {
             tracks: [],
             type: RainlinkSearchResultType.SEARCH,
             detectedType: detected.type,
-            error: "Music node (Lavalink) is currently offline or reconnecting. Please try again in a moment.",
+            error: isDirectMode
+                ? "Direct audio engine is initializing or unavailable. Please try again in a moment."
+                : "Music node (Lavalink) is currently offline or reconnecting. Please try again in a moment.",
         };
     }
 
@@ -1034,7 +1121,7 @@ async function smartSearch(client, rawInput, options = {}) {
                 tracks: [],
                 type: RainlinkSearchResultType.SEARCH,
                 detectedType: "direct_audio",
-                error: "Direct HTTP audio streaming is disabled on the connected Lavalink server.",
+                error: "Direct HTTP audio streaming is disabled on the connected audio engine.",
             };
         }
 
@@ -1052,7 +1139,7 @@ async function smartSearch(client, rawInput, options = {}) {
 
     // 4. YouTube, YouTube Music, SoundCloud, Bandcamp URLs
     if (detected.isUrl) {
-        if (detected.type === "bandcamp" && nodeSupportsSource(activeNode, "bandcamp") === false) {
+        if (!activeNode.isDirect && detected.type === "bandcamp" && nodeSupportsSource(activeNode, "bandcamp") === false) {
             return {
                 tracks: [],
                 type: RainlinkSearchResultType.SEARCH,
@@ -1061,7 +1148,7 @@ async function smartSearch(client, rawInput, options = {}) {
             };
         }
 
-        if (detected.type === "soundcloud" && nodeSupportsSource(activeNode, "soundcloud") === false) {
+        if (!activeNode.isDirect && detected.type === "soundcloud" && nodeSupportsSource(activeNode, "soundcloud") === false) {
             return {
                 tracks: [],
                 type: RainlinkSearchResultType.SEARCH,

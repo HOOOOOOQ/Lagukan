@@ -105,7 +105,7 @@ async function enqueueSingleTrackAndRespond(client, interaction, track) {
         userId: interaction.user?.id,
         command: "play",
         waitForTrackStart: true,
-        timeoutMs: 9000,
+        timeoutMs: client.config?.lavalinkEnabled ? 9000 : 15000,
     });
 
     if (!outcome.ok) {
@@ -116,7 +116,7 @@ async function enqueueSingleTrackAndRespond(client, interaction, track) {
                 iconURL: client.user?.displayAvatarURL?.(),
             })
             .setDescription(
-                `❌ Could not play ${titleLine}.\n\n**Reason:** ${outcome.error || "Audio stream failed to initialize on Lavalink."}`,
+                `❌ Could not play ${titleLine}.\n\n**Reason:** ${outcome.error || "Audio stream failed to initialize."}`,
             );
         return safeEditReply(interaction, { embeds: [failEmbed], components: [] });
     }
@@ -214,7 +214,7 @@ async function enqueuePlaylistAndRespond(client, interaction, searchResult) {
             userId: interaction.user?.id,
             command: "play_playlist",
             waitForTrackStart: true,
-            timeoutMs: 9000,
+            timeoutMs: client.config?.lavalinkEnabled ? 9000 : 15000,
         });
 
         if (!outcome.ok) {
@@ -233,6 +233,7 @@ async function enqueuePlaylistAndRespond(client, interaction, searchResult) {
     const totalDurationMs = searchResult.tracks.slice(0, staged.totalScheduled).reduce((acc, t) => acc + Number(t.duration || 0), 0);
     const firstTrack = searchResult.tracks[0];
     const sourceLabel = formatTrackSourceLabel(firstTrack);
+    const audioEngineNote = client.config?.lavalinkEnabled ? "supported Lavalink sources" : "built-in Direct Voice engine (YouTube)";
 
     const embed = new EmbedBuilder()
         .setColor(embedColor)
@@ -244,7 +245,7 @@ async function enqueuePlaylistAndRespond(client, interaction, searchResult) {
         .setDescription(
             `Queued **\`${staged.totalScheduled}\`** tracks${staged.truncatedCount > 0 ? ` *(capped from ${searchResult.tracks.length} tracks)*` : ""}.` +
                 (searchResult.isMetadataMirrored
-                    ? `\n*Metadata resolved from **${searchResult.sourcePlatform === "deezer" ? "Deezer" : "Spotify"}** — audio streamed via supported Lavalink sources.*`
+                    ? `\n*Metadata resolved from **${searchResult.sourcePlatform === "deezer" ? "Deezer" : "Spotify"}** — audio streamed via ${audioEngineNote}.*`
                     : ""),
         )
         .addFields(

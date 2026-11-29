@@ -50,6 +50,7 @@ module.exports = async (client, oldState, newState) => {
         if (movedPlayer) {
             clearPlaybackVoiceStatus(client, movedPlayer, oldState.channelId).catch(() => {});
             movedPlayer.voiceId = newState.channelId;
+            if (movedPlayer.voice) movedPlayer.voice.voiceId = newState.channelId;
             if (movedPlayer.queue?.current) setPlaybackVoiceStatus(client, movedPlayer, movedPlayer.queue.current).catch(() => {});
             await openOrSyncVoiceSession666(client, movedPlayer).catch(() => {});
         }

@@ -322,7 +322,7 @@ export default function InstallPage({
                 <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
                     <span className="badge badge-purple">Langkah 3</span>
                     <h2 style={{ fontSize: "1.1rem", fontWeight: 800 }}>
-                        Pengecekan Kebutuhan Sistem (Node.js, Git, FFmpeg, & Java Opsional)
+                        Pengecekan Kebutuhan Sistem (Node.js, Git, FFmpeg, & Lavalink Opsional)
                     </h2>
                 </div>
                 <p style={{ fontSize: "0.88rem", color: "var(--text-secondary)", marginBottom: 10 }}>
@@ -343,8 +343,8 @@ export default function InstallPage({
                             <Cpu size={16} color="#c084fc" /> Paket Wajib Bot
                         </div>
                         <p style={{ fontSize: "0.82rem", color: "var(--text-secondary)", marginTop: 4 }}>
-                            • <strong>Node.js v18+</strong> (<code>nodejs-lts</code>)<br />• <strong>Git</strong> & <strong>Curl</strong>
-                            <br />• <strong>FFmpeg</strong> (utilitas pendukung audio)
+                            • <strong>Node.js v20+</strong> (<code>nodejs-lts</code>)<br />• <strong>Git</strong> & <strong>Curl</strong>
+                            <br />• <strong>FFmpeg</strong> (audio engine bawaan tanpa Lavalink, filter & seek)
                         </p>
                     </div>
 
@@ -357,11 +357,11 @@ export default function InstallPage({
                         }}
                     >
                         <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: "0.9rem" }}>
-                            <Terminal size={16} color="#c084fc" /> Paket Opsional (Java)
+                            <Terminal size={16} color="#c084fc" /> Paket Opsional (Java / Lavalink)
                         </div>
                         <p style={{ fontSize: "0.82rem", color: "var(--text-secondary)", marginTop: 4 }}>
-                            • <strong>OpenJDK 17+</strong> hanya diperlukan jika Anda menjalankan server <code>Lavalink.jar</code> lokal di
-                            Ubuntu <code>proot-distro</code>. Untuk Termux murni, gunakan host Lavalink v4 eksternal.
+                            • <strong>Java / Lavalink tidak diperlukan</strong> karena 666 MUSIC memakai Direct Voice Engine bawaan (DAVE
+                            E2EE). <strong>OpenJDK 17+</strong> hanya opsional jika Anda sengaja mengaktifkan <code>LAVALINK_ENABLED=true</code>.
                         </p>
                     </div>
                 </div>

@@ -254,10 +254,10 @@ async function processValidatedSongRequest(client, { guild, member, user, textCh
             userId: user.id,
             command: "musicrequest",
             waitForTrackStart: true,
-            timeoutMs: 8000,
+            timeoutMs: client.config?.lavalinkEnabled ? 8000 : 15000,
         });
         if (!startRes.ok) {
-            return { ok: false, error: startRes.error || "Gagal memulai audio pada Lavalink." };
+            return { ok: false, error: startRes.error || "Gagal memulai pemutaran audio." };
         }
         await ensureNowPlayingDashboardVisible(client, player, startRes.track || searchRes.tracks[0]);
     } else {

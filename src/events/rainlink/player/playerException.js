@@ -27,7 +27,7 @@ async function tryAlternateSourceFallback(client, player) {
 
     for (const engine of altEngines.slice(0, 2)) {
         const res = await client.rainlink.search(query, { requester: failedTrack.requester, engine }).catch(() => null);
-        const backup = res?.tracks?.[0];
+        const backup = res?.tracks?.find((t) => t?.encoded && (!failedTrack.identifier || t.identifier !== failedTrack.identifier));
         if (backup?.encoded) {
             backup._playbackFallbackTried = true;
             await Promise.resolve(player.play(backup, { replaceCurrent: true })).catch(() => {});

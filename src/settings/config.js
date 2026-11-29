@@ -1,6 +1,14 @@
 const { VoicePlugin } = require("rainlink-voice");
 require("dotenv").config({ path: "./.env", quiet: true });
 
+const rawAudioEngine = sanitizeEnvValue(process.env.AUDIO_ENGINE).toLowerCase();
+const lavalinkEnabled =
+    rawAudioEngine === "lavalink"
+        ? true
+        : rawAudioEngine === "direct" || rawAudioEngine === "standalone" || rawAudioEngine === "nolavalink"
+          ? false
+          : parseBoolean(process.env.LAVALINK_ENABLED, false);
+
 module.exports = {
     // GENERAL DETAILS
     botName: process.env.BOT_NAME || "666 MUSIC", // Discord bot name
@@ -26,7 +34,11 @@ module.exports = {
         enabled: parseBoolean(process.env.VOICE_LOG_ENABLED, true),
     },
 
-    // RAINLINK DETAILS
+    // AUDIO ENGINE MODE: "direct" (built-in @discordjs/voice + DAVE E2EE, no Lavalink) or "lavalink"
+    lavalinkEnabled,
+    audioEngine: lavalinkEnabled ? "lavalink" : "direct",
+
+    // RAINLINK DETAILS (Used when LAVALINK_ENABLED=true)
     lavalinkSource: process.env.LAVALINK_SOURCE || "sp", // Available Lavalink sources, based on the sources you've enabled in your Lavalink configuration. For example, if you enable the Spotify source, then "sp" will refer to "spsearch". Will be used if "sourceID" option is provided in the play command.
     rainlinkOptions: {
         resume: true, // whether to resume the player after restart
