@@ -151,7 +151,7 @@ module.exports = {
             const requiredCap = FILTER_REQUIRED_CAPABILITY[mode];
             if (requiredCap && !nodeSupportsFilter(player.node, requiredCap)) {
                 embed.setDescription(
-                    `The \`${FILTER_LABELS[mode] || mode}\` filter (\`${requiredCap}\`) is disabled on the connected Lavalink node.`,
+                    `The \`${FILTER_LABELS[mode] || mode}\` filter (\`${requiredCap}\`) is disabled on the connected audio engine.`,
                 );
                 return safeEditReply(interaction, { embeds: [embed] });
             }

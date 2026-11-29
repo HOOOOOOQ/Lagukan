@@ -15,7 +15,10 @@
         "format:check": "prettier -c ."
     },
     "dependencies": {
+        "@discordjs/voice": "^0.19.2",
+        "@distube/ytdl-core": "^5.2.1",
         "@resvg/resvg-wasm": "^2.6.2",
+        "@snazzah/davey": "^0.1.12",
         "chalk": "^4.1.2",
         "dejavu-fonts-ttf": "^2.37.3",
         "discord-hybrid-sharding": "^2.2.6",
@@ -25,9 +28,13 @@
         "lodash": "^4.17.23",
         "mongoose": "^9.2.1",
         "node-cron": "^4.2.1",
+        "opusscript": "^0.0.8",
         "pretty-ms": "^9.3.0",
+        "prism-media": "^1.3.5",
         "rainlink": "1.2.9",
-        "rainlink-voice": "^1.0.1"
+        "rainlink-voice": "^1.0.1",
+        "youtubei.js": "^18.3.0",
+        "yt-search": "^2.13.1"
     },
     "devDependencies": {
         "@types/node-cron": "^3.0.11",
@@ -63,5 +70,8 @@
     "bugs": {
         "url": "https://github.com/HOOOOOOQ/Lagukan/issues"
     },
-    "homepage": "https://github.com/HOOOOOOQ/Lagukan#readme"
+    "homepage": "https://github.com/HOOOOOOQ/Lagukan#readme",
+    "optionalDependencies": {
+        "ffmpeg-static": "^5.3.0"
+    }
 }

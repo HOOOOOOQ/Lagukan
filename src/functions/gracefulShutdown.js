@@ -10,6 +10,9 @@ function installGracefulShutdown(client) {
         clearInterval(client._nodeHealthTimer);
         clearInterval(client._presenceInterval);
         for (const timer of client._auto247Timers?.values?.() || []) clearTimeout(timer);
+        if (typeof client.rainlink?.destroyAll === "function") {
+            await client.rainlink.destroyAll().catch(() => {});
+        }
         for (const node of client.rainlink?.nodes?.all?.() || []) {
             clearTimeout(node._lagukanReconnectTimer);
             try {

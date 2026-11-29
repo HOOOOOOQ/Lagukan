@@ -67,6 +67,7 @@ function syncNodeRestSession(node) {
  */
 async function waitForNodeSessionReady(node, timeoutMs = 5000) {
     if (!node) return false;
+    if (node.isDirect && node.state === NODE_STATE_CONNECTED && !node.sudoDisconnect) return true;
     if (node.state !== NODE_STATE_CONNECTED || node.sudoDisconnect) return false;
     if (syncNodeRestSession(node)) return true;
     // Allow custom test/mock drivers that do not use Lavalink4 WebSocket session handshakes
@@ -764,6 +765,10 @@ function initializeNodeHealthManager(client) {
 
     patchClientLibrarySendPacket(client);
     installPlayerCreationGuard(client);
+
+    if (client.rainlink.directNode) {
+        return;
+    }
 
     const maxRetries = clampInt(process.env.LAVALINK_RETRY_COUNT, 1, 50, 10);
     const retryTimeout = clampInt(process.env.LAVALINK_RETRY_TIMEOUT, 2000, 60000, 5000);

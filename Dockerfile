@@ -26,6 +26,9 @@ FROM node:20-alpine AS production
 # Set environment
 ENV NODE_ENV=production
 
+# Install FFmpeg for Direct Voice audio transcoding, seeking, and real-time filters
+RUN apk add --no-cache ffmpeg
+
 # Create non-root user for security
 RUN addgroup -g 1001 -S lagukan && \
     adduser -S lagukan -u 1001

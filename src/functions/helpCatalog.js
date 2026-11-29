@@ -410,7 +410,7 @@ const COMMAND_DOCS = [
         params: "Wajib: `mode` (16 preset + `clear`) • Opsional: `eq_preset` (khusus mode `equalizer`)",
         example: "/filter mode:bass • /filter mode:nightcore • /filter mode:clear",
         permission: "Anggota di voice yang sama (DJ Role/Admin jika DJ Mode aktif)",
-        limits: "Memerlukan dukungan filter aktif pada server Lavalink; perubahan efek membutuhkan ~1–2 detik buffer.",
+        limits: "Mendukung Direct Audio Engine (FFmpeg) dan server Lavalink; perubahan efek membutuhkan ~1–2 detik buffer.",
     },
     {
         name: "profile-notification",

@@ -1,6 +1,6 @@
 # Lagukan Music Bot - Docker Compose
-# Includes: Lagukan Bot and MongoDB
-# Requires: External Lavalink server (configure via LAVALINK_* env vars)
+# Includes: Lagukan Bot (Direct Voice Engine built-in, no Lavalink required) and MongoDB
+# Optional: External Lavalink server (enable via LAVALINK_ENABLED=true)
 
 services:
     # ================================
@@ -28,7 +28,10 @@ services:
             # Voice Activity Logger Configuration
             - VOICE_LOG_ENABLED=${VOICE_LOG_ENABLED:-true}
             - TIMEZONE=${TIMEZONE:-Asia/Jakarta}
-            # Lavalink Connection
+            # Audio Engine Configuration
+            - AUDIO_ENGINE=${AUDIO_ENGINE:-direct}
+            - LAVALINK_ENABLED=${LAVALINK_ENABLED:-false}
+            # Optional Lavalink Connection (used only when LAVALINK_ENABLED=true)
             - LAVALINK_NAME=${LAVALINK_NAME:-Lagukan}
             - LAVALINK_HOST=${LAVALINK_HOST:-host.docker.internal}
             - LAVALINK_PORT=${LAVALINK_PORT:-2333}

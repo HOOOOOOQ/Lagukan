@@ -48,6 +48,10 @@ module.exports = async (client, player, track, message) => {
     }
 
     // Note: RainlinkPlayer#play() automatically advances to the next track or emits queueEmpty on trackResolveError
+    if (player._awaitingInitialTrackStart && player.queue.isEmpty) {
+        return;
+    }
+
     if (!player.queue.isEmpty) {
         embed.setDescription(`Could not resolve audio for **${track?.title || "track"}**. Advancing to the next song...`);
         if (channel) await channel.send({ embeds: [embed] }).catch(() => {});

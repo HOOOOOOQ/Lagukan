@@ -129,9 +129,9 @@ install_termux_pkg_if_missing "node" "nodejs-lts"
 if ! command -v ffmpeg >/dev/null 2>&1; then
   if [ "\$IS_TERMUX" = "1" ] && command -v pkg >/dev/null 2>&1; then
     info "Menginstal FFmpeg di Termux..."
-    pkg install -y ffmpeg || warn "FFmpeg gagal diinstal otomatis; audio tetap berjalan melalui Lavalink server."
+    pkg install -y ffmpeg || warn "FFmpeg gagal diinstal otomatis; jalankan 'pkg install -y ffmpeg' untuk dukungan filter & seek penuh."
   else
-    warn "FFmpeg tidak ditemukan secara lokal (opsional karena pemrosesan audio ditangani oleh node Lavalink)."
+    warn "FFmpeg tidak ditemukan secara lokal; disarankan menginstal FFmpeg untuk dukungan seek & audio filter Direct Voice."
   fi
 else
   ok "FFmpeg terdeteksi."
@@ -146,7 +146,7 @@ ok "Node.js $(node -v) & Git $(git --version | awk '{print $3}') siap digunakan.
 if command -v java >/dev/null 2>&1; then
   ok "Java terdeteksi (opsional untuk Lavalink lokal)."
 else
-  info "Java tidak terpasang (tidak wajib — direkomendasikan memakai node Lavalink v4 eksternal di Termux)."
+  info "Java & Lavalink tidak diperlukan — 666 MUSIC memakai Direct Voice Engine bawaan (dengan DAVE E2EE)."
 fi
 
 # ------------------------------------------------------------------------------
@@ -333,7 +333,11 @@ LAGUKAN_API_URL=\${API_BASE_URL}
 LAGUKAN_INSTALL_ID=\${INST_ID}
 LAGUKAN_API_KEY=\${INST_KEY}
 
-# LAVALINK v4 CONFIGURATION (Ubah ke host Lavalink v4 pilihan Anda jika perlu)
+# AUDIO ENGINE: Direct Voice Engine bawaan (TANPA perlu Lavalink!)
+AUDIO_ENGINE=direct
+LAVALINK_ENABLED=false
+
+# OPSIONAL LAVALINK v4 (Hanya digunakan jika LAVALINK_ENABLED=true)
 LAVALINK_NAME=Lagukan
 LAVALINK_HOST=localhost
 LAVALINK_PORT=2333

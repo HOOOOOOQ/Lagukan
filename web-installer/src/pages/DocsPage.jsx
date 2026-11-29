@@ -182,12 +182,13 @@ export default function DocsPage({ health, onCopyText, copiedKey, onNavigate }) 
                         </p>
                     </div>
                     <div>
-                        <strong style={{ color: "#fff" }}>• Audio suara tidak keluar / koneksi Lavalink gagal di Termux:</strong>
+                        <strong style={{ color: "#fff" }}>• Audio suara tidak keluar / gagal memutar musik di Termux:</strong>
                         <p>
-                            Protokol enkripsi suara Discord DAVE membutuhkan server <strong>Lavalink v4.2.2+</strong>. Pada perangkat
-                            Android Termux, gunakan host node Lavalink v4 eksternal pada variabel <code>LAVALINK_HOST</code>,{" "}
-                            <code>LAVALINK_PORT</code>, dan <code>LAVALINK_PASSWORD</code> di <code>~/Lagukan/.env</code> (atau jalankan
-                            Lavalink di dalam <code>proot-distro</code> Ubuntu).
+                            Secara default 666 MUSIC berjalan dengan <strong>Direct Voice Engine bawaan (tanpa Lavalink)</strong> dan sudah
+                            mendukung enkripsi suara Discord DAVE E2EE. Pastikan paket <code>ffmpeg</code> sudah terpasang di Termux (
+                            <code>pkg install -y ffmpeg</code>). Jika Anda ingin menggunakan server Lavalink v4.2.2+ eksternal secara
+                            manual, ubah <code>LAVALINK_ENABLED=true</code> dan atur <code>LAVALINK_HOST</code>,{" "}
+                            <code>LAVALINK_PORT</code>, serta <code>LAVALINK_PASSWORD</code> di <code>~/Lagukan/.env</code>.
                         </p>
                     </div>
                     <div>

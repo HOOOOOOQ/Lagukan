@@ -1,4 +1,5 @@
 const { RainlinkPlayerState } = require("rainlink");
+const { getVoiceConnection } = require("@discordjs/voice");
 const { normalizeGuildData } = require("./createData.js");
 const Logger = require("../utils/logger");
 
@@ -354,6 +355,16 @@ async function performManualLeave(client, guild, player = null) {
                 // Ignore voice handler disconnect error
             }
             client.rainlink.voices.delete(gId);
+        }
+
+        const voiceGroup = client?.rainlink?._voiceGroup || client?.user?.id || client?._voiceGroupId;
+        const directConn = voiceGroup ? getVoiceConnection(gId, String(voiceGroup)) : getVoiceConnection(gId);
+        if (directConn) {
+            try {
+                directConn.destroy();
+            } catch {
+                // Ignore direct voice connection cleanup error
+            }
         }
 
         if (guild.members?.me?.voice?.channelId && typeof guild.members.me.voice.disconnect === "function") {

@@ -2,6 +2,8 @@ const { Client, Collection, GatewayIntentBits, Partials } = require("discord.js"
 const { ClusterClient, getInfo } = require("discord-hybrid-sharding");
 const { Rainlink, Library } = require("rainlink");
 const config = require("../settings/config.js");
+const { DirectRainlinkManager } = require("../functions/directAudio/directManager.js");
+const { resolveFfmpegBinary, resolveYtDlpBinary } = require("../functions/directAudio/audioPipeline.js");
 const { initializeNodeHealthManager } = require("../functions/nodeHealthManager.js");
 const Logger = require("../utils/logger");
 
@@ -70,12 +72,29 @@ class LagukanClient extends Client {
         this._processedInteractionIds = new Set();
         this._processedMessageIds = new Set();
 
-        this.rainlink = new Rainlink({
-            nodes: this.config.rainlinkNodes,
-            library: new Library.DiscordJS(this),
-            plugins: this.config.rainlinkPlugins,
-            options: this.config.rainlinkOptions,
-        });
+        if (this.config.lavalinkEnabled) {
+            this.rainlink = new Rainlink({
+                nodes: this.config.rainlinkNodes,
+                library: new Library.DiscordJS(this),
+                plugins: this.config.rainlinkPlugins,
+                options: this.config.rainlinkOptions,
+            });
+            Logger.info("[AudioEngine] Running in Lavalink mode (LAVALINK_ENABLED=true)");
+        } else {
+            this.rainlink = new DirectRainlinkManager(this, {
+                options: this.config.rainlinkOptions,
+            });
+            const ffmpegPath = resolveFfmpegBinary();
+            const ytdlpPath = resolveYtDlpBinary();
+            Logger.info(
+                `[AudioEngine] Running in Direct Voice mode (Non-Lavalink, DAVE E2EE enabled | FFmpeg=${ffmpegPath ? "ready" : "missing-fallback"} | yt-dlp=${ytdlpPath ? "ready" : "optional"})`,
+            );
+            if (!ffmpegPath) {
+                Logger.warn(
+                    "[AudioEngine] FFmpeg binary not detected. Installing FFmpeg (`pkg install ffmpeg` on Termux or `apt install ffmpeg` on Linux) is strongly recommended for seeking, audio filters, and MP4/AAC/MP3 playback.",
+                );
+            }
+        }
 
         initializeNodeHealthManager(this);
         require("../functions/imageMessageRenderer.js").installImageMessageHandlers(this);

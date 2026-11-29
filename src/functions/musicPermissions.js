@@ -352,11 +352,16 @@ async function startPlayerIfIdle(client, player, options = {}) {
         }
     }
 
+    const isDirectEngine = Boolean(player.node?.isDirect);
     const hasLiveWsNode = Boolean(
-        player.node?.driver?.wsClient && typeof client?.rainlink?.on === "function" && typeof client?.rainlink?.off === "function",
+        (player.node?.driver?.wsClient || isDirectEngine) &&
+            typeof client?.rainlink?.on === "function" &&
+            typeof client?.rainlink?.off === "function",
     );
     const waitForStart = Boolean(options.waitForTrackStart && hasLiveWsNode);
-    const timeoutMs = Math.max(1500, Number(options.timeoutMs || 9000));
+    const timeoutMs = isDirectEngine
+        ? Math.max(15000, Number(options.timeoutMs || 15000))
+        : Math.max(1500, Number(options.timeoutMs || 9000));
 
     if (!waitForStart) {
         try {
@@ -372,12 +377,17 @@ async function startPlayerIfIdle(client, player, options = {}) {
                 nodeStatus: player.node?.options?.name || "Lavalink",
                 errorMessage: err,
             });
-            return { ok: false, error: err?.message || "Failed to start audio playback on Lavalink.", warnings };
+            return {
+                ok: false,
+                error: err?.message || (isDirectEngine ? "Failed to start audio playback." : "Failed to start audio playback on Lavalink."),
+                warnings,
+            };
         }
     }
 
     // Attach temporary guild-scoped event listeners BEFORE calling player.play() so fast loopback events are never missed
     let cleanupListeners = () => {};
+    player._awaitingInitialTrackStart = true;
     const eventOutcomePromise = new Promise((resolve) => {
         let settled = false;
         const finish = (payload) => {
@@ -394,7 +404,7 @@ async function startPlayerIfIdle(client, player, options = {}) {
 
         const onPlayerException = (p, data) => {
             if (String(p?.guildId) !== String(player.guildId)) return;
-            const msg = data?.exception?.message || data?.message || "Lavalink reported a track playback exception.";
+            const msg = data?.exception?.message || data?.message || "Audio player reported a playback exception.";
             finish({ ok: false, error: msg });
         };
 
@@ -411,7 +421,9 @@ async function startPlayerIfIdle(client, player, options = {}) {
             if (code === 4017) {
                 finish({
                     ok: false,
-                    error: "Discord voice gateway closed with code 4017 (DAVE E2EE required). Upgrade Lavalink server to v4.2.2+ with libdave.",
+                    error: isDirectEngine
+                        ? "Discord voice gateway closed with code 4017 (DAVE E2EE error)."
+                        : "Discord voice gateway closed with code 4017 (DAVE E2EE required). Upgrade Lavalink server to v4.2.2+ with libdave.",
                 });
             } else if (code === 4014) {
                 finish({ ok: false, error: "Bot was disconnected or lacks permission in the Discord voice channel (code 4014)." });
@@ -421,18 +433,21 @@ async function startPlayerIfIdle(client, player, options = {}) {
         const timer = setTimeout(() => {
             const nodeCaps = getCachedNodeCapabilities(player.node);
             const daveHint =
-                nodeCaps?.daveCapable === false
+                !isDirectEngine && nodeCaps?.daveCapable === false
                     ? " (Connected Lavalink node is < v4.2.0 without Discord DAVE E2EE support — upgrade Lavalink to v4.2.2+)"
                     : "";
             finish({
                 ok: false,
-                error: `Timed out waiting for Lavalink audio stream to start${daveHint}. Check Lavalink audio source plugins & UDP voice connectivity.`,
+                error: isDirectEngine
+                    ? "Timed out waiting for direct audio stream to start. Check FFmpeg & YouTube network connectivity."
+                    : `Timed out waiting for Lavalink audio stream to start${daveHint}. Check Lavalink audio source plugins & UDP voice connectivity.`,
             });
         }, timeoutMs);
         if (typeof timer.unref === "function") timer.unref();
 
         cleanupListeners = () => {
             clearTimeout(timer);
+            player._awaitingInitialTrackStart = false;
             client.rainlink.off("trackStart", onTrackStart);
             client.rainlink.off("playerException", onPlayerException);
             client.rainlink.off("trackResolveError", onTrackResolveError);
@@ -450,7 +465,7 @@ async function startPlayerIfIdle(client, player, options = {}) {
         await Promise.resolve(player.play());
     } catch (err) {
         cleanupListeners();
-        Logger.music("error", "Lavalink play() rejected during startup", {
+        Logger.music("error", isDirectEngine ? "Direct player play() rejected during startup" : "Lavalink play() rejected during startup", {
             guildId: player.guildId,
             userId: options.userId,
             command: options.command || "play",
@@ -458,7 +473,11 @@ async function startPlayerIfIdle(client, player, options = {}) {
             nodeStatus: player.node?.options?.name || "Lavalink",
             errorMessage: err,
         });
-        return { ok: false, error: err?.message || "Lavalink failed to start track.", warnings };
+        return {
+            ok: false,
+            error: err?.message || (isDirectEngine ? "Direct audio engine failed to start track." : "Lavalink failed to start track."),
+            warnings,
+        };
     }
 
     const outcome = await eventOutcomePromise;

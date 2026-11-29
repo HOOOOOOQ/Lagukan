@@ -115,7 +115,7 @@ async function startGuessTheSongGame(client, { guild, member, user, channel, dif
     const searchRes = await smartSearch(client, picked.query, { requester: client.user });
     const resolvedTrack = searchRes?.tracks?.[0];
     if (!resolvedTrack) {
-        return { ok: false, error: "Gagal memuat potongan audio tebak lagu dari source Lavalink." };
+        return { ok: false, error: "Gagal memuat potongan audio tebak lagu dari source audio." };
     }
 
     let player;

@@ -5,7 +5,7 @@
 <h1 align="center">666 MUSIC</h1>
 
 <p align="center">
-  Shard-ready Discord music bot powered by Rainlink, Lavalink, and Discord.js v14.
+  Shard-ready Discord music bot powered by a built-in Direct Voice Engine (no Lavalink required) or optional Lavalink v4, built with Discord.js v14.
 </p>
 
 <p align="center">
@@ -53,9 +53,9 @@ Windows PowerShell:
 Copy-Item .env.example .env
 ```
 
-3. Fill all required keys in `.env` (`TOKEN`, `MONGO_URI`, Lavalink connection values, etc).
+3. Fill all required keys in `.env` (`TOKEN`, `MONGO_URI`, etc. — **no Lavalink server required by default!**).
 4. Add your dev ID in `src/settings/config.js`.
-5. Start MongoDB + Lavalink.
+5. Start MongoDB (or use Cloud Mode via `web-installer/`).
 6. Run **666 MUSIC**:
 
 ```bash
@@ -65,12 +65,13 @@ npm start
 ## `📢` Main Features
 
 - ☑️ Discord.js v14 + `discord-hybrid-sharding` architecture (auto shard/cluster mode)
-- ☑️ Rainlink Lavalink client with configurable drivers (`v3` / `v4`) and voice plugin enabled
+- ☑️ **Built-in Direct Voice Engine (`AUDIO_ENGINE=direct` / `LAVALINK_ENABLED=false`, default)** — streams directly via `@discordjs/voice` with Discord **DAVE E2EE (`@snazzah/davey`)**, FFmpeg audio filters/seeking, and multi-tier YouTube/SoundCloud/HTTP playback without needing Java or an external Lavalink server
+- ☑️ Optional external Lavalink mode (`LAVALINK_ENABLED=true`) via Rainlink (`v3` / `v4`)
 - ☑️ Full slash command music suite: play, queue, skip, loop, filter, seek, volume, etc.
 - ☑️ Interactive now-playing controller with buttons (pause/resume, volume, loop, shuffle, previous, skip, stop)
 - ☑️ Queue pagination with button-based navigation
 - ☑️ automatic 24/7 mode with reconnect persistence per bot and guild
-- ☑️ Autoplay toggle (`/autoplay`) with YouTube-only fallback behavior
+- ☑️ Autoplay toggle (`/autoplay`) with YouTube recommendation fallback behavior
 - ☑️ Per-user ban system and maintenance mode (developer `@BotMention` commands)
 - ☑️ MongoDB-backed guild/user state with periodic sync
 - ☑️ Lyrics lookup for current song (`/lyric`)
@@ -83,10 +84,10 @@ npm start
 ## `📌` Requirements
 
 - Node.js **20.19+** (LTS) ([Download / Docs](https://nodejs.org/en/download))
-- MongoDB **5+** ([MongoDB Community Download](https://www.mongodb.com/try/download/community))
-- Lavalink server ([Lavalink Docs](https://lavalink.dev/getting-started/))
-- Java **17+ (LTS)** ([OpenJDK Downloads](https://adoptium.net/temurin/releases/?version=17)) (if you run your own Lavalink)
+- **FFmpeg** (strongly recommended for seeking, 16 real-time audio filters, and AAC/MP3/MP4 playback — bundled optionally via `ffmpeg-static` or installed via system `apt` / `brew` / `pkg install ffmpeg`)
+- MongoDB **5+** ([MongoDB Community Download](https://www.mongodb.com/try/download/community)) or Cloud DB via `web-installer/`
 - Discord bot token ([Discord Developer Portal Guide](https://discordjs.guide/preparations/setting-up-a-bot-application.html))
+- **Lavalink server + Java 17+** *(Optional — only needed if you set `LAVALINK_ENABLED=true`)*
 
 ## `🎛️` Command Overview
 
@@ -130,16 +131,18 @@ Create a `.env` file from `.env.example`.
 | `VOICE_LOG_ENABLED` | `true`         | Enable/disable Voice Activity Logger in active Voice Channel Chat (`true`/`false`) |
 | `TIMEZONE`          | `Asia/Jakarta` | Timezone for voice log timestamps (e.g. WIB)                                       |
 
-### Lavalink Connection
+### Audio Engine & Optional Lavalink Connection
 
-| Key                 | Default             | Purpose                                   |
-| ------------------- | ------------------- | ----------------------------------------- |
-| `LAVALINK_NAME`     | `Lagukan`           | Node name                                 |
-| `LAVALINK_HOST`     | `localhost`         | Lavalink host                             |
-| `LAVALINK_PORT`     | `2333`              | Lavalink port                             |
-| `LAVALINK_PASSWORD` | `youshallnotpass`   | Lavalink password                         |
-| `LAVALINK_SECURE`   | `false`             | Use secure connection (`true` / `false`)  |
-| `LAVALINK_DRIVER`   | `lavalink/v4/koinu` | Rainlink driver for your Lavalink version |
+| Key                 | Default             | Purpose                                                                     |
+| ------------------- | ------------------- | --------------------------------------------------------------------------- |
+| `AUDIO_ENGINE`      | `direct`            | Audio engine mode: `direct` (no Lavalink needed) or `lavalink`              |
+| `LAVALINK_ENABLED`  | `false`             | Enable external Lavalink server instead of built-in Direct Voice Engine     |
+| `LAVALINK_NAME`     | `Lagukan`           | Node name (only used when `LAVALINK_ENABLED=true`)                          |
+| `LAVALINK_HOST`     | `localhost`         | Lavalink host (only used when `LAVALINK_ENABLED=true`)                      |
+| `LAVALINK_PORT`     | `2333`              | Lavalink port (only used when `LAVALINK_ENABLED=true`)                      |
+| `LAVALINK_PASSWORD` | `youshallnotpass`   | Lavalink password (only used when `LAVALINK_ENABLED=true`)                  |
+| `LAVALINK_SECURE`   | `false`             | Use secure connection (`true` / `false`)                                    |
+| `LAVALINK_DRIVER`   | `lavalink/v4/koinu` | Rainlink driver for your Lavalink version                                   |
 
 ### Rainlink Search
 
@@ -215,7 +218,7 @@ Copy-Item .env.example .env
 
 4. Fill all required keys in `.env`
 5. Configure developer IDs in `src/settings/config.js`
-6. Start Lavalink + MongoDB
+6. Start MongoDB (and Lavalink only if `LAVALINK_ENABLED=true`)
 7. Start **666 MUSIC**:
 
 ```bash
@@ -226,13 +229,13 @@ npm start
 
 This repository includes:
 
-- `Dockerfile` for the 666 MUSIC bot image
+- `Dockerfile` for the 666 MUSIC bot image (with FFmpeg pre-installed for Direct Voice playback)
 - `docker-compose.yml` for 666 MUSIC bot + MongoDB
 
 ### Important
 
-- Lavalink is **external** in current compose setup.
-- Set `LAVALINK_HOST` to your Lavalink host (`host.docker.internal` is used as compose default).
+- By default (`LAVALINK_ENABLED=false`), **666 MUSIC runs standalone without any Lavalink container or server**.
+- To optionally connect an external Lavalink server, set `LAVALINK_ENABLED=true` and `LAVALINK_HOST` (`host.docker.internal` is used as compose default).
 
 ### Run
 
@@ -269,7 +272,7 @@ For stage channels, also allow:
 ## `🧪` Troubleshooting
 
 - **Bot offline**: verify `TOKEN` and intents in Discord Developer Portal
-- **No music playback**: verify Lavalink host/port/password/driver and Java/Lavalink logs
+- **No music playback / filters unavailable**: ensure `ffmpeg` is installed (`ffmpeg -version`), or if `LAVALINK_ENABLED=true`, verify Lavalink host/port/password/driver and Java/Lavalink logs
 - **Autoplay not working**: autoplay currently depends on YouTube track context
 - **Leaves VC too quickly**: increase `LEAVE_TIMEOUT` or configure automatic 24/7
 - **No DB persistence**: verify `MONGO_URI` connectivity

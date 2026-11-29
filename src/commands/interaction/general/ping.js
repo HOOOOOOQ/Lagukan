@@ -17,9 +17,10 @@ module.exports = {
     devOnly: false,
     run: async (client, interaction) => {
         const botName = client.config.botName || "666 MUSIC";
+        const engineLabel = client.config.lavalinkEnabled ? "Lavalink" : "Direct Voice (No Lavalink)";
         const embed = new EmbedBuilder()
             .setColor(client.config.embedColor)
-            .setDescription(`🏓 **${botName}** Pong! \`${Math.round(client.ws.ping)}ms\`.`);
+            .setDescription(`🏓 **${botName}** Pong! \`${Math.round(client.ws.ping)}ms\` • Engine: \`${engineLabel}\`.`);
 
         return safeReply(interaction, { embeds: [embed], flags: MessageFlags.Ephemeral });
     },
