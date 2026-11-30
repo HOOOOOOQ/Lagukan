@@ -32,6 +32,8 @@ const DESKTOP_CHROME_UA =
 const DEFAULT_INNERTUBE_PO_TOKEN_CLIENTS = [
     "MWEB",
     "WEB_EMBEDDED",
+    "TV_EMBEDDED",
+    "TV",
     "YTMUSIC",
 ];
 
@@ -1483,6 +1485,22 @@ function parseInstanceList(envVal, defaults) {
     return defaults;
 }
 
+async function parseJsonOrThrow(res, label = "Endpoint") {
+    const ctype = String(res.headers?.get?.("content-type") || "").toLowerCase();
+    if (ctype.includes("text/html")) {
+        throw new Error(`${label} returned HTML instead of JSON`);
+    }
+    if (typeof res.text === "function") {
+        const raw = await res.text();
+        const trimmed = String(raw || "").trimStart();
+        if (trimmed.startsWith("<")) {
+            throw new Error(`${label} returned HTML instead of JSON`);
+        }
+        return JSON.parse(raw);
+    }
+    return res.json();
+}
+
 async function discoverInvidiousInstances() {
     if (cachedInvidiousInstances && Date.now() - cachedInvidiousAt < INSTANCE_CACHE_TTL_MS) {
         return cachedInvidiousInstances;
@@ -1493,7 +1511,7 @@ async function discoverInvidiousInstances() {
             signal: AbortSignal.timeout(3500),
         });
         if (res.ok) {
-            const list = await res.json();
+            const list = await parseJsonOrThrow(res, "Invidious directory");
             if (Array.isArray(list)) {
                 const healthy = list
                     .map((entry) => entry?.[1])
@@ -1530,7 +1548,7 @@ async function discoverPipedInstances() {
             signal: AbortSignal.timeout(4000),
         });
         if (res.ok) {
-            const list = await res.json();
+            const list = await parseJsonOrThrow(res, "Piped directory");
             if (Array.isArray(list)) {
                 const healthy = list
                     .filter((item) => item?.api_url && Number(item.uptime_7d || 0) >= 80)
@@ -1566,7 +1584,10 @@ async function trySingleInvidiousInstance(base, videoId, preferOpusDirect = fals
     if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
     }
-    const data = await res.json();
+    const data = await parseJsonOrThrow(res, "Invidious");
+    if (data?.error) {
+        throw new Error(String(data.error));
+    }
     const formats = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
     const muxedFormats = !preferOpusDirect && Array.isArray(data?.formatStreams) ? data.formatStreams : [];
     const audioCandidates = formats
@@ -1624,7 +1645,10 @@ async function trySinglePipedInstance(base, videoId, preferOpusDirect) {
     if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
     }
-    const data = await res.json();
+    const data = await parseJsonOrThrow(res, "Piped");
+    if (data?.error) {
+        throw new Error(String(data.error));
+    }
     const streams = Array.isArray(data?.audioStreams) ? data.audioStreams : [];
     const candidates = streams
         .filter((s) => s?.url && !s.videoOnly)
@@ -1856,10 +1880,20 @@ async function openTrackStream(track, options = {}) {
     const solverRecentlyFailed = Date.now() < ytPlayerSolverFailedUntil;
     if ((sawBotCheck || process.env.YOUTUBE_COOKIE) && !solverRecentlyFailed && Date.now() + 6000 < deadline) {
         try {
-            return await tryYtdlInstance(getBotGuardYtdlClient(), "ytdl-botguard", true);
+            let potTimer = null;
+            const potAttempt = tryYtdlInstance(getBotGuardYtdlClient(), "ytdl-botguard", true);
+            const potTimed = new Promise((_, reject) => {
+                potTimer = setTimeout(() => reject(new Error("ytdl-botguard timed out")), 6500);
+                if (typeof potTimer.unref === "function") potTimer.unref();
+            });
+            try {
+                return await Promise.race([potAttempt, potTimed]);
+            } finally {
+                if (potTimer) clearTimeout(potTimer);
+            }
         } catch (err) {
             const msg = err?.message || String(err);
-            if (/could not prepare player|player_solve_failed|could not load player/i.test(msg)) {
+            if (/could not prepare player|player_solve_failed|could not load player|timed out/i.test(msg)) {
                 ytPlayerSolverFailedUntil = Date.now() + PLAYER_SOLVER_FAIL_TTL_MS;
             }
             if (/not a bot|login_required|sign in/i.test(msg)) {
@@ -1874,7 +1908,10 @@ async function openTrackStream(track, options = {}) {
     let mintedPoToken = null;
     if (Date.now() + 2000 < deadline) {
         try {
-            const ytJsDeadline = Math.min(deadline, Date.now() + 10500);
+            const remaining = deadline - Date.now();
+            // Always reserve at least 5s for Tier 3/4 proxy & Cobalt fallback when budget allows
+            const ytJsCap = remaining > 7500 ? Math.min(9500, remaining - 5000) : remaining;
+            const ytJsDeadline = Date.now() + ytJsCap;
             const ytJsOutcome = await openYoutubeiMultiClientStream(videoId, {
                 preferOpusDirect,
                 hasFfmpeg,
@@ -1890,29 +1927,51 @@ async function openTrackStream(track, options = {}) {
         }
     }
 
-    // Tier 3: Parallel Invidious (&local=true server-side audio proxy) & Piped edge fallback
-    if (Date.now() + 1500 < deadline) {
-        const edgeDeadline = Math.min(deadline, Date.now() + 8000);
-        const edgeResult = await openPipedOrInvidiousStream(videoId, {
-            preferOpusDirect,
-            errors,
-            deadline: edgeDeadline,
-        });
-        if (edgeResult) {
-            return edgeResult;
-        }
-    }
-
-    // Tier 4: External Video-to-MP3 / Cobalt v10 audio converter fallback
+    // Tier 3 + Tier 4 in parallel: Invidious/Piped proxy edges + External Video-to-MP3 / Cobalt v10 converter
     const canonicalWatchUrl = `https://www.youtube.com/watch?v=${videoId}`;
-    if (Date.now() + 1500 < deadline) {
-        const converterResult = await openExternalAudioConverterStream(canonicalWatchUrl, {
-            preferOpusDirect,
-            errors,
-            budgetMs: Math.min(8000, Math.max(3000, deadline - Date.now())),
-        });
-        if (converterResult) {
-            return converterResult;
+    if (Date.now() + 1200 < deadline) {
+        const proxyBudget = Math.max(3000, deadline - Date.now());
+        const proxyDeadline = Date.now() + proxyBudget;
+        let proxyWinnerClaimed = false;
+        const wrapProxyRace = (promise, label) =>
+            promise.then((res) => {
+                if (!res) {
+                    throw new Error(`${label} unavailable`);
+                }
+                if (proxyWinnerClaimed) {
+                    try {
+                        if (res.inputStream && !res.inputStream.destroyed) res.inputStream.destroy();
+                        res.cleanupExtras?.();
+                    } catch {
+                        // Ignore
+                    }
+                    throw new Error("Superseded by faster proxy");
+                }
+                proxyWinnerClaimed = true;
+                return res;
+            });
+
+        try {
+            return await Promise.any([
+                wrapProxyRace(
+                    openPipedOrInvidiousStream(videoId, {
+                        preferOpusDirect,
+                        errors,
+                        deadline: proxyDeadline,
+                    }),
+                    "invidious/piped",
+                ),
+                wrapProxyRace(
+                    openExternalAudioConverterStream(canonicalWatchUrl, {
+                        preferOpusDirect,
+                        errors,
+                        budgetMs: proxyBudget,
+                    }),
+                    "cobalt/converter",
+                ),
+            ]);
+        } catch {
+            // Both Tier 3 and Tier 4 exhausted; fall through to Tier 5 / error
         }
     }
 

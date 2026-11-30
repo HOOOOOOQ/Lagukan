@@ -170,6 +170,7 @@ class DirectPlayer {
         this._cleanupActiveAudio = null;
         this._audioResource = null;
         this._connection = null;
+        this._connHandlers = null;
         this._subscription = null;
         this._updateTimer = null;
         this._manualStopAt = 0;
@@ -208,6 +209,7 @@ class DirectPlayer {
         const ap = playerFactory({
             behaviors: {
                 noSubscriber: NoSubscriberBehavior.Pause,
+                maxMissedFrames: 250,
             },
         });
 
@@ -217,6 +219,7 @@ class DirectPlayer {
             Logger.debug(`[DirectPlayer] AudioPlayer error (${this.guildId}): ${err?.message || err}`);
             if (this.state === STATE_DESTROYED || this.sudoDestroy) return;
             if (gen !== this._playbackGeneration) return;
+            this._playbackGeneration += 1;
             this._stopActiveAudioResource();
             this._stopUpdateTimer();
             this.playing = false;
@@ -231,6 +234,17 @@ class DirectPlayer {
         });
 
         ap.on("stateChange", (oldState, newState) => {
+            if (newState.status === AudioPlayerStatus.AutoPaused && !this.paused && !this.sudoDestroy && this.state !== STATE_DESTROYED) {
+                Logger.debug(`[DirectPlayer] AudioPlayer AutoPaused (${this.guildId}); verifying voice subscription.`);
+                if (this._connection && typeof this._connection.subscribe === "function") {
+                    try {
+                        this._subscription = this._connection.subscribe(this._audioPlayer);
+                    } catch {
+                        // Ignore
+                    }
+                }
+            }
+
             if (oldState.status !== AudioPlayerStatus.Idle && newState.status === AudioPlayerStatus.Idle) {
                 const resourceGen = oldState.resource?.metadata?._generation;
                 if (resourceGen !== undefined && resourceGen !== this._playbackGeneration) {
@@ -239,11 +253,72 @@ class DirectPlayer {
                 if (this.state === STATE_DESTROYED || this.sudoDestroy) {
                     return;
                 }
+                const neverStarted =
+                    oldState.status === AudioPlayerStatus.Buffering ||
+                    (oldState.resource && oldState.resource.started === false && Number(oldState.resource.playbackDuration || 0) === 0);
+                if (neverStarted) {
+                    const failedTrack = oldState.resource?.metadata?.track || this.queue?.current || null;
+                    void this._handleZeroByteStreamFailure(resourceGen ?? this._playbackGeneration, failedTrack);
+                    return;
+                }
                 void this._handleNaturalTrackEnd(resourceGen ?? this._playbackGeneration);
             }
         });
 
         return ap;
+    }
+
+    _detachConnectionListeners(targetConn = null) {
+        if (!this._connHandlers) return;
+        const { connection, onError, onStateChange } = this._connHandlers;
+        if (targetConn && connection !== targetConn) return;
+        try {
+            if (typeof connection?.off === "function") {
+                connection.off("error", onError);
+                connection.off("stateChange", onStateChange);
+            } else if (typeof connection?.removeListener === "function") {
+                connection.removeListener("error", onError);
+                connection.removeListener("stateChange", onStateChange);
+            }
+        } catch {
+            // Ignore
+        }
+        this._connHandlers = null;
+    }
+
+    async _waitForDaveReady(connection, timeoutMs = 2000) {
+        const networking = connection?.state?.networking;
+        const dave = networking?.state?.dave;
+        if (!dave || Number(dave.protocolVersion || 0) <= 0 || dave.session?.ready) {
+            return true;
+        }
+        return new Promise((resolve) => {
+            let done = false;
+            const finish = (ready) => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                clearInterval(poll);
+                if (typeof networking?.off === "function") networking.off("transitioned", onTransitioned);
+                else if (typeof networking?.removeListener === "function") networking.removeListener("transitioned", onTransitioned);
+                resolve(ready);
+            };
+            const onTransitioned = () => finish(Boolean(dave.session?.ready));
+            if (typeof networking?.on === "function") {
+                networking.on("transitioned", onTransitioned);
+            }
+            const poll = setInterval(() => {
+                if (dave.session?.ready || connection?.state?.status === VoiceConnectionStatus.Destroyed) {
+                    finish(Boolean(dave.session?.ready));
+                }
+            }, 25);
+            if (typeof poll.unref === "function") poll.unref();
+            const timer = setTimeout(() => {
+                Logger.debug(`[DirectPlayer] DAVE E2EE transition pending after ${timeoutMs}ms (${this.guildId}); continuing.`);
+                finish(Boolean(dave.session?.ready));
+            }, timeoutMs);
+            if (typeof timer.unref === "function") timer.unref();
+        });
     }
 
     async connect() {
@@ -271,14 +346,20 @@ class DirectPlayer {
             daveEncryption: true,
         });
 
+        if (this._connection && this._connection !== connection) {
+            this._detachConnectionListeners(this._connection);
+        } else {
+            this._detachConnectionListeners(connection);
+        }
+
         this._connection = connection;
         this.voice.state = STATE_CONNECTED;
 
-        connection.on("error", (err) => {
+        const onError = (err) => {
             Logger.debug(`[DirectPlayer] VoiceConnection error (${this.guildId}): ${err?.message || err}`);
-        });
+        };
 
-        connection.on("stateChange", (_oldState, newState) => {
+        const onStateChange = (_oldState, newState) => {
             if (this.state === STATE_DESTROYED || this.sudoDestroy) return;
             if (newState.status === VoiceConnectionStatus.Disconnected) {
                 if (newState.reason === 0 /* WebSocketClose */ && newState.closeCode === 4014) {
@@ -309,7 +390,11 @@ class DirectPlayer {
                     this.destroy().catch(() => {});
                 }
             }
-        });
+        };
+
+        connection.on("error", onError);
+        connection.on("stateChange", onStateChange);
+        this._connHandlers = { connection, onError, onStateChange };
 
         try {
             await entersFn(connection, VoiceConnectionStatus.Ready, voiceTimeoutMs);
@@ -317,6 +402,8 @@ class DirectPlayer {
             this._destroyVoiceConnection();
             throw new Error(`Voice connection timed out (${err?.message || "Ready state not reached"})`);
         }
+
+        await this._waitForDaveReady(connection, 2000);
 
         if (typeof connection.subscribe === "function") {
             this._subscription = connection.subscribe(this._audioPlayer);
@@ -326,6 +413,7 @@ class DirectPlayer {
     }
 
     _destroyVoiceConnection() {
+        this._detachConnectionListeners();
         if (this._subscription && typeof this._subscription.unsubscribe === "function") {
             try {
                 this._subscription.unsubscribe();
@@ -343,6 +431,26 @@ class DirectPlayer {
             this._connection = null;
         }
         this.voice.state = STATE_DISCONNECTED;
+    }
+
+    async _handleZeroByteStreamFailure(generation, track) {
+        if (generation !== this._playbackGeneration || this.state === STATE_DESTROYED || this.sudoDestroy) {
+            return;
+        }
+        this._playbackGeneration += 1;
+        this._stopActiveAudioResource();
+        this._stopUpdateTimer();
+        this.playing = false;
+        this.paused = true;
+        this.track = null;
+        this._seekOffsetMs = 0;
+        this.manager.emit("playerException", this, {
+            track: track || this.queue?.current || null,
+            exception: {
+                message: "Audio pipeline ended before producing playable audio frames",
+                severity: "COMMON",
+            },
+        });
     }
 
     _stopActiveAudioResource() {
@@ -720,6 +828,25 @@ class DirectPlayer {
             return this;
         }
 
+        if (this._connection && this.voiceId) {
+            const connStatus = this._connection.state?.status;
+            if (connStatus === VoiceConnectionStatus.Destroyed || connStatus === VoiceConnectionStatus.Disconnected) {
+                try {
+                    await this.connect();
+                } catch (connErr) {
+                    Logger.debug(`[DirectPlayer] Voice reconnect before playback skipped (${this.guildId}): ${connErr?.message || connErr}`);
+                }
+            }
+            if (!startPaused && this._connection) {
+                await this._waitForDaveReady(this._connection, 1500);
+            }
+        }
+
+        if (generation !== this._playbackGeneration || this.state === STATE_DESTROYED || this.sudoDestroy) {
+            built.cleanup();
+            return this;
+        }
+
         this._cleanupActiveAudio = built.cleanup;
         this._audioResource = built.resource;
         this._seekOffsetMs = Math.max(0, Number(seekMs || 0));
@@ -727,13 +854,16 @@ class DirectPlayer {
         this.playing = !startPaused;
         this.paused = startPaused;
 
+        if (this._connection && typeof this._connection.subscribe === "function") {
+            const subPlayer = this._connection.state?.subscription?.player;
+            if (!this._subscription || (subPlayer && subPlayer !== this._audioPlayer)) {
+                this._subscription = this._connection.subscribe(this._audioPlayer);
+            }
+        }
+
         this._audioPlayer.play(built.resource);
         if (startPaused) {
             this._audioPlayer.pause(true);
-        }
-
-        if (this._connection && !this._subscription && typeof this._connection.subscribe === "function") {
-            this._subscription = this._connection.subscribe(this._audioPlayer);
         }
 
         this._startUpdateTimer();
@@ -820,6 +950,12 @@ class DirectPlayer {
     async resume() {
         this.checkDestroyed();
         if (!this.paused) return this;
+        if (this._connection && typeof this._connection.subscribe === "function") {
+            const subPlayer = this._connection.state?.subscription?.player;
+            if (!this._subscription || (subPlayer && subPlayer !== this._audioPlayer)) {
+                this._subscription = this._connection.subscribe(this._audioPlayer);
+            }
+        }
         this._audioPlayer.unpause();
         this.paused = false;
         this.playing = true;
@@ -921,6 +1057,22 @@ class DirectPlayer {
         this.checkDestroyed();
         this.mute = Boolean(enable);
         this.voice.mute = this.mute;
+        if (
+            this._connection &&
+            this.voiceId &&
+            this._connection.state?.status !== VoiceConnectionStatus.Destroyed &&
+            typeof this._connection.rejoin === "function"
+        ) {
+            try {
+                this._connection.rejoin({
+                    channelId: this.voiceId,
+                    selfDeaf: this.deaf,
+                    selfMute: this.mute,
+                });
+            } catch {
+                // Ignore
+            }
+        }
         return this;
     }
 
@@ -928,6 +1080,22 @@ class DirectPlayer {
         this.checkDestroyed();
         this.deaf = Boolean(enable);
         this.voice.deaf = this.deaf;
+        if (
+            this._connection &&
+            this.voiceId &&
+            this._connection.state?.status !== VoiceConnectionStatus.Destroyed &&
+            typeof this._connection.rejoin === "function"
+        ) {
+            try {
+                this._connection.rejoin({
+                    channelId: this.voiceId,
+                    selfDeaf: this.deaf,
+                    selfMute: this.mute,
+                });
+            } catch {
+                // Ignore
+            }
+        }
         return this;
     }
 

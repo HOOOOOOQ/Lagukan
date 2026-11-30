@@ -10,6 +10,7 @@ const {
     FILTER_PRESETS,
     buildFfmpegFilterArgs,
     clampVolumeRatio,
+    createPlayableAudioResource,
     resolveFfmpegBinary,
     waitForReadableFirstBytes,
 } = require("../src/functions/directAudio/audioPipeline.js");
@@ -56,7 +57,7 @@ const {
 const { Platform } = require("youtubei.js");
 const trackResolveErrorHandler = require("../src/events/rainlink/player/trackResolveError.js");
 const { fetchNodeCapabilities, getAnyConnectedNode, nodeSupportsFilter, nodeSupportsSource } = require("../src/functions/nodeHealthManager.js");
-const { getOrCreateGuildPlayer, startPlayerIfIdle } = require("../src/functions/musicPermissions.js");
+const { findAutoplayRecommendation, getOrCreateGuildPlayer, startPlayerIfIdle } = require("../src/functions/musicPermissions.js");
 const { createMetadataBackedTrack, smartSearch, validateDirectAudioUrl } = require("../src/functions/musicSourceResolver.js");
 
 function createFakeVoiceDeps() {
@@ -1441,3 +1442,263 @@ test("soundcloudEngine falls back from HEAD 405 to GET when resolving on.soundcl
         _resetClientIdCacheForTest();
     }
 });
+
+test("createPlayableAudioResource rejects 0-byte or corrupt FFmpeg input instead of starting silent playback", async (t) => {
+    if (!resolveFfmpegBinary()) {
+        t.skip("No FFmpeg binary available in test environment");
+        return;
+    }
+
+    await assert.rejects(
+        () =>
+            createPlayableAudioResource({
+                inputStream: Readable.from([Buffer.from("not-valid-audio-data")]),
+                firstBytesTimeoutMs: 5000,
+            }),
+        (err) => err instanceof Error && err.message.length > 0,
+    );
+});
+
+test("soundcloudEngine streams unencrypted HLS playlists in pure Node.js including init map and segments", async () => {
+    _resetClientIdCacheForTest();
+    const validCid = "HlsStreamClientId12345678901234";
+
+    setScFetchForTest(async (url) => {
+        const str = String(url);
+        if (str === "https://soundcloud.com/") {
+            return new Response(`<script src="https://a-v2.sndcdn.com/assets/app.js"></script>`, { status: 200 });
+        }
+        if (str.includes("app.js")) {
+            return new Response(`client_id:"${validCid}"`, { status: 200 });
+        }
+        if (str.includes("/tracks/777?")) {
+            return Response.json({
+                id: 777,
+                media: {
+                    transcodings: [
+                        {
+                            url: "https://api-v2.soundcloud.com/media/777/hls",
+                            format: { protocol: "hls", mime_type: "audio/mp4" },
+                        },
+                    ],
+                },
+            });
+        }
+        if (str.includes("/media/777/hls")) {
+            return Response.json({ url: "https://cf-hls-media.sndcdn.com/playlist/master.m3u8" });
+        }
+        if (str.includes("master.m3u8")) {
+            return new Response("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\nhttps://cf-hls-media.sndcdn.com/playlist/media.m3u8\n", {
+                status: 200,
+            });
+        }
+        if (str.includes("media.m3u8")) {
+            return new Response(
+                [
+                    "#EXTM3U",
+                    '#EXT-X-MAP:URI="init.mp4"',
+                    "#EXTINF:10.0,",
+                    "seg-1.m4s",
+                    "#EXTINF:10.0,",
+                    "seg-2.m4s",
+                    "#EXT-X-ENDLIST",
+                ].join("\n"),
+                { status: 200 },
+            );
+        }
+        if (str.endsWith("init.mp4")) return new Response(Buffer.from("INIT|"), { status: 200 });
+        if (str.endsWith("seg-1.m4s")) return new Response(Buffer.from("SEG1|"), { status: 200 });
+        if (str.endsWith("seg-2.m4s")) return new Response(Buffer.from("SEG2"), { status: 200 });
+        return new Response("Not Found", { status: 404 });
+    });
+
+    try {
+        const scTrack = createDirectTrack(
+            {
+                identifier: "777",
+                title: "HLS Song",
+                author: "Artist",
+                uri: "https://soundcloud.com/artist/hls-song",
+                sourceName: "soundcloud",
+            },
+            { id: "u-1" },
+        );
+        const res = await openSoundCloudStream(scTrack, { preferOpusDirect: false });
+        assert.equal(res.directUrl, null);
+        assert.ok(res.inputStream);
+        const chunks = [];
+        for await (const c of res.inputStream) chunks.push(c);
+        assert.equal(Buffer.concat(chunks).toString("utf8"), "INIT|SEG1|SEG2");
+    } finally {
+        setScFetchForTest(null);
+        _resetClientIdCacheForTest();
+    }
+});
+
+test("DirectPlayer enforces DAVE E2EE wait, maxMissedFrames tolerance, Buffering->Idle failure isolation, and setMute/setDeaf rejoin", async () => {
+    let capturedApOpts = null;
+    const rejoinCalls = [];
+    const dave = {
+        protocolVersion: 1,
+        session: { ready: false },
+    };
+    const networking = new EventEmitter();
+    networking.state = { dave };
+
+    const { deps, audioPlayers } = createFakeVoiceDeps();
+    const wrappedDeps = {
+        ...deps,
+        createAudioPlayer: (opts) => {
+            capturedApOpts = opts;
+            return deps.createAudioPlayer(opts);
+        },
+        entersState: async (target, status) => {
+            target.state = { ...(target.state || {}), status };
+            return target;
+        },
+        joinVoiceChannel: (opts) => {
+            const conn = deps.joinVoiceChannel(opts);
+            conn.state = {
+                status: VoiceConnectionStatus.Ready,
+                networking,
+            };
+            conn.rejoin = (cfg) => {
+                rejoinCalls.push(cfg);
+                return true;
+            };
+            setTimeout(() => {
+                dave.session.ready = true;
+                networking.emit("transitioned", 1);
+            }, 30);
+            return conn;
+        },
+        openTrackStream: async () => ({
+            inputStream: Readable.from([Buffer.from("fake")]),
+            directUrl: null,
+            alreadySeekedInSource: false,
+            cleanupExtras: null,
+        }),
+        createPlayableAudioResource: async ({ metadata }) => ({
+            resource: {
+                metadata,
+                playbackDuration: 0,
+                started: false,
+                volume: { setVolume() {} },
+            },
+            cleanup() {},
+        }),
+    };
+
+    const client = {
+        guilds: { cache: new Map([["g-dave", { voiceAdapterCreator: () => ({}) }]]) },
+        ws: { ping: 20 },
+    };
+    const manager = new DirectRainlinkManager(client, { options: { defaultVolume: 100 } }, wrappedDeps);
+    const trackEnds = [];
+    const playerExceptions = [];
+    manager.on("trackEnd", (_p, t) => trackEnds.push(t));
+    manager.on("playerException", (_p, data) => playerExceptions.push(data));
+
+    const player = await manager.create({ guildId: "g-dave", voiceId: "v-1", textId: "t-1" });
+    assert.equal(dave.session.ready, true);
+    assert.ok(Number(capturedApOpts?.behaviors?.maxMissedFrames || 0) >= 200);
+
+    player.setMute(true);
+    player.setDeaf(false);
+    assert.equal(rejoinCalls.length, 2);
+    assert.equal(rejoinCalls[1].selfMute, true);
+    assert.equal(rejoinCalls[1].selfDeaf, false);
+
+    const track = createDirectTrack({
+        identifier: "silent-1",
+        title: "Zero Audio Track",
+        author: "Tester",
+        duration: 180000,
+        uri: "https://soundcloud.com/tester/zero",
+        sourceName: "soundcloud",
+    });
+    await player.play(track);
+
+    // Simulate Buffering -> Idle silent stream failure (never played any audio frames)
+    const ap = audioPlayers[0];
+    const failedResource = player._audioResource;
+    ap.state = { status: AudioPlayerStatus.Idle, resource: null };
+    ap.emit("stateChange", { status: AudioPlayerStatus.Buffering, resource: failedResource }, { status: AudioPlayerStatus.Idle });
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(trackEnds.length, 0);
+    assert.equal(playerExceptions.length, 1);
+    assert.match(playerExceptions[0].exception.message, /before producing playable audio frames/i);
+
+    await player.destroy();
+});
+
+test("findAutoplayRecommendation prioritizes SoundCloud/Audius over YouTube Mix when YouTube is bot-flagged", async () => {
+    _resetYoutubeHealthForTest();
+    markYoutubeBotFlagged();
+    const searchCalls = [];
+
+    const scFull = createDirectTrack({
+        identifier: "sc-full-1",
+        title: "Full Track",
+        author: "NF",
+        duration: 210000,
+        uri: "https://soundcloud.com/nf/full-track",
+        sourceName: "soundcloud",
+    });
+    const scSnip = createDirectTrack({
+        identifier: "sc-snip-1",
+        title: "Snip Track",
+        author: "NF",
+        duration: 30000,
+        uri: "https://soundcloud.com/nf/snip-track",
+        sourceName: "soundcloud",
+    });
+    scSnip.pluginInfo = { ...(scSnip.pluginInfo || {}), scPolicy: "SNIP" };
+
+    const seed = createDirectTrack({
+        identifier: "dQw4w9WgXcQ",
+        title: "Seed Song",
+        author: "NF",
+        duration: 200000,
+        uri: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        sourceName: "youtube",
+    });
+
+    const fakeClient = {
+        user: { id: "bot-1" },
+        rainlink: {
+            search: async (query, opts) => {
+                searchCalls.push({ query, engine: opts?.engine || "url" });
+                if (opts?.engine === "soundcloud") {
+                    return { tracks: [scSnip, scFull] };
+                }
+                return { tracks: [] };
+            },
+        },
+    };
+    const fakePlayer = {
+        guildId: "g-ap",
+        node: { isDirect: true },
+        queue: { previous: [seed] },
+    };
+
+    try {
+        const picked = await findAutoplayRecommendation(fakeClient, fakePlayer);
+        assert.ok(picked);
+        assert.equal(picked.identifier, "sc-full-1");
+        assert.equal(searchCalls[0].engine, "soundcloud");
+        assert.ok(!searchCalls[0].query.includes("list=RD"));
+    } finally {
+        _resetYoutubeHealthForTest();
+    }
+});
+
+test("@discordjs/voice dependency report includes aes-256-gcm, @noble/ciphers, opusscript, and @snazzah/davey", () => {
+    const report = generateDependencyReport();
+    assert.match(report, /native crypto support for aes-256-gcm:\s*yes/i);
+    assert.match(report, /@noble\/ciphers:/i);
+    assert.match(report, /opusscript:/i);
+    assert.match(report, /@snazzah\/davey:/i);
+});
+

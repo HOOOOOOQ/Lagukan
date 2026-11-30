@@ -6,6 +6,7 @@ const { getAnyConnectedNode, waitForNodeSessionReady, getCachedNodeCapabilities 
 const { serializeTrack } = require("./musicSourceResolver.js");
 const { getPremiumAccess } = require("./premiumSystem.js");
 const { resolveFfmpegBinary } = require("./directAudio/audioPipeline.js");
+const { isYoutubeBotFlagged } = require("./directAudio/youtubeEngine.js");
 const Logger = require("../utils/logger");
 
 const MAX_HISTORY_ITEMS = 50;
@@ -941,12 +942,14 @@ async function findAutoplayRecommendation(client, player) {
         if (id && recentSeen.has(id)) return false;
         if (uri && recentSeen.has(uri)) return false;
         if (title && recentSeen.has(title)) return false;
+        if (cand.pluginInfo?.scPolicy === "SNIP") return false;
         if (Number(cand.duration || 0) > 20 * 60 * 1000) return false;
         if (/\b(1\s*hour|10\s*hour|karaoke|instrumental\s*loop)\b/i.test(title)) return false;
         return true;
     };
 
     const requester = seedTrack.requester || client.user;
+    const ytBotFlagged = Boolean(player?.node?.isDirect && isYoutubeBotFlagged());
     const ytIdCandidate = /^[A-Za-z0-9_-]{11}$/.test(String(seedTrack.identifier || ""))
         ? seedTrack.identifier
         : (() => {
@@ -954,8 +957,8 @@ async function findAutoplayRecommendation(client, player) {
               return m?.[1] || null;
           })();
 
-    // 1. Try YouTube Music Radio Mix when we have a valid 11-char video identifier
-    if (ytIdCandidate) {
+    // 1. Try YouTube Music Radio Mix first when YouTube is healthy (otherwise prioritize SoundCloud/Audius first)
+    if (ytIdCandidate && !ytBotFlagged) {
         const mixUrl = `https://music.youtube.com/watch?v=${ytIdCandidate}&list=RD${ytIdCandidate}`;
         const mixRes = await client.rainlink.search(mixUrl, { requester }).catch(() => null);
         const candidates = (mixRes?.tracks || []).filter(isUnseen);
@@ -965,9 +968,10 @@ async function findAutoplayRecommendation(client, player) {
         }
     }
 
-    // 2. Fallback: Search similar songs by artist & title across YouTube Music -> SoundCloud
+    // 2. Search similar songs by artist & title (prioritizing SoundCloud/Audius when YouTube is bot-flagged)
     const cleanAuthor = String(seedTrack.author || "")
         .replace(/ - Topic$/i, "")
+        .replace(/VEVO$/i, "")
         .trim();
     const cleanTitle = String(seedTrack.title || "").trim();
     const queries = [
@@ -976,7 +980,9 @@ async function findAutoplayRecommendation(client, player) {
     ].filter(Boolean);
 
     const autoplayEngines = player?.node?.isDirect
-        ? ["youtubeMusic", "youtube", "soundcloud", "audius"]
+        ? ytBotFlagged
+            ? ["soundcloud", "audius", "youtubeMusic", "youtube"]
+            : ["youtubeMusic", "youtube", "soundcloud", "audius"]
         : ["youtubeMusic", "youtube", "soundcloud"];
 
     for (const q of queries) {
@@ -987,6 +993,16 @@ async function findAutoplayRecommendation(client, player) {
                 const topPool = candidates.slice(0, Math.min(6, candidates.length));
                 return topPool[Math.floor(Math.random() * topPool.length)];
             }
+        }
+    }
+
+    if (ytIdCandidate && ytBotFlagged) {
+        const mixUrl = `https://music.youtube.com/watch?v=${ytIdCandidate}&list=RD${ytIdCandidate}`;
+        const mixRes = await client.rainlink.search(mixUrl, { requester }).catch(() => null);
+        const candidates = (mixRes?.tracks || []).filter(isUnseen);
+        if (candidates.length > 0) {
+            const topPool = candidates.slice(0, Math.min(8, candidates.length));
+            return topPool[Math.floor(Math.random() * topPool.length)];
         }
     }
 
