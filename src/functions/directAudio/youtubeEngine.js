@@ -23,25 +23,16 @@ const Logger = require("../../utils/logger");
 const VIDEO_INFO_CACHE_TTL_MS = 120 * 1000;
 const MAX_VIDEO_CACHE_ENTRIES = 60;
 const INSTANCE_CACHE_TTL_MS = 30 * 60 * 1000;
+const BOT_FLAG_TTL_MS = 10 * 60 * 1000;
+const PLAYER_SOLVER_FAIL_TTL_MS = 15 * 60 * 1000;
 const RANGED_CHUNK_SIZE = 8 * 1024 * 1024;
 const DESKTOP_CHROME_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
-const DEFAULT_INNERTUBE_DIRECT_CLIENTS = [
-    "ANDROID_VR",
-    "IOS",
-    "VISIONOS",
-    "TV_EMBEDDED",
-    "ANDROID",
-    "YTMUSIC_ANDROID",
-];
-
 const DEFAULT_INNERTUBE_PO_TOKEN_CLIENTS = [
     "MWEB",
     "WEB_EMBEDDED",
-    "WEB",
     "YTMUSIC",
-    "TV",
 ];
 
 const DEFAULT_PIPED_INSTANCES = [
@@ -72,6 +63,24 @@ let cachedInvidiousAt = 0;
 let cachedPipedInstances = null;
 let cachedPipedAt = 0;
 let evaluatorRegistered = false;
+let ytBotFlaggedUntil = 0;
+let ytPlayerSolverFailedUntil = 0;
+
+function isYoutubeBotFlagged() {
+    if (process.env.YOUTUBE_COOKIE || process.env.YOUTUBE_PROXY) {
+        return false;
+    }
+    return Date.now() < ytBotFlaggedUntil;
+}
+
+function markYoutubeBotFlagged(durationMs = BOT_FLAG_TTL_MS) {
+    ytBotFlaggedUntil = Math.max(ytBotFlaggedUntil, Date.now() + durationMs);
+}
+
+function _resetYoutubeHealthForTest() {
+    ytBotFlaggedUntil = 0;
+    ytPlayerSolverFailedUntil = 0;
+}
 
 function getProxyFetch() {
     if (cachedProxyFetch !== undefined) {
@@ -104,7 +113,7 @@ async function mintYouTubePoToken(videoId) {
         if (!sharedPoTokenProviderPromise) {
             const proxyFetch = getProxyFetch();
             sharedPoTokenProviderPromise = createPoTokenProvider({
-                timeoutMs: 12000,
+                timeoutMs: 8000,
                 ...(proxyFetch ? { fetch: proxyFetch } : {}),
             }).catch((err) => {
                 sharedPoTokenProviderPromise = null;
@@ -271,7 +280,7 @@ function getStreamYtdlClient() {
             cookie,
             ...(proxyFetch ? { fetch: proxyFetch } : {}),
             clients,
-            timeoutMs: 12000,
+            timeoutMs: 8000,
         });
     }
     return sharedStreamYtdl;
@@ -295,7 +304,7 @@ function getBotGuardYtdlClient() {
                 return token;
             },
             clients,
-            timeoutMs: 12000,
+            timeoutMs: 8000,
         });
     }
     return sharedBotGuardYtdl;
@@ -1335,7 +1344,7 @@ async function tryYoutubeiClient(yt, videoId, clientName, { poToken, preferOpusD
             contentLength: format.content_length || 0,
             fetchFn: yt.session?.http?.fetch_function || globalThis.fetch,
         });
-        const inputStream = await waitForReadableFirstBytes(rawStream, 9000);
+        const inputStream = await waitForReadableFirstBytes(rawStream, 6500);
         return {
             result: {
                 inputStream,
@@ -1355,7 +1364,40 @@ async function tryYoutubeiClient(yt, videoId, clientName, { poToken, preferOpusD
     }
 }
 
-async function openYoutubeiMultiClientStream(videoId, { preferOpusDirect, hasFfmpeg, errors, initialPoToken = null }) {
+async function raceYoutubeiClients(yt, videoId, clientNames, opts) {
+    let won = false;
+    let botCheckHits = 0;
+    const tasks = clientNames.map(async (clientName) => {
+        const { result, botCheck } = await tryYoutubeiClient(yt, videoId, clientName, opts);
+        if (botCheck) botCheckHits += 1;
+        if (!result) {
+            throw new Error(`youtubei(${clientName}) failed`);
+        }
+        if (won) {
+            try {
+                if (result.inputStream && !result.inputStream.destroyed) result.inputStream.destroy();
+                result.cleanupExtras?.();
+            } catch {
+                // Ignore
+            }
+            throw new Error("Superseded by faster client");
+        }
+        won = true;
+        return result;
+    });
+
+    try {
+        const stream = await Promise.any(tasks);
+        return { stream, botCheckHits };
+    } catch {
+        return { stream: null, botCheckHits };
+    }
+}
+
+async function openYoutubeiMultiClientStream(
+    videoId,
+    { preferOpusDirect, hasFfmpeg, errors, initialPoToken = null, deadline = Date.now() + 18000 },
+) {
     const yt = await getInnertubeClient();
     const customOrder = String(process.env.YOUTUBE_INNERTUBE_CLIENTS || "")
         .split(",")
@@ -1364,6 +1406,7 @@ async function openYoutubeiMultiClientStream(videoId, { preferOpusDirect, hasFfm
 
     if (customOrder.length > 0) {
         for (const clientName of customOrder) {
+            if (Date.now() >= deadline) break;
             const { result } = await tryYoutubeiClient(yt, videoId, clientName, {
                 poToken: initialPoToken,
                 preferOpusDirect,
@@ -1375,31 +1418,52 @@ async function openYoutubeiMultiClientStream(videoId, { preferOpusDirect, hasFfm
         return { stream: null, poToken: initialPoToken };
     }
 
-    let botCheckHits = 0;
-    for (const clientName of DEFAULT_INNERTUBE_DIRECT_CLIENTS) {
-        const { result, botCheck } = await tryYoutubeiClient(yt, videoId, clientName, {
+    // Skip unauthenticated mobile/VR clients immediately if this VPS IP is already known bot-flagged
+    if (!isYoutubeBotFlagged() && Date.now() < deadline) {
+        const fastDirect = await raceYoutubeiClients(yt, videoId, ["ANDROID_VR", "IOS"], {
             poToken: initialPoToken,
             preferOpusDirect,
             hasFfmpeg,
             errors,
         });
-        if (result) return { stream: result, poToken: initialPoToken };
-        if (botCheck) {
-            botCheckHits += 1;
-            // Fast-fail direct unauthenticated clients once the VPS IP is confirmed bot-flagged
-            if (botCheckHits >= 2) break;
+        if (fastDirect.stream) {
+            return { stream: fastDirect.stream, poToken: initialPoToken };
+        }
+        if (fastDirect.botCheckHits >= 2) {
+            markYoutubeBotFlagged();
+        } else if (!isYoutubeBotFlagged() && Date.now() + 2000 < deadline) {
+            const extraDirect = await raceYoutubeiClients(yt, videoId, ["VISIONOS", "TV_EMBEDDED"], {
+                poToken: initialPoToken,
+                preferOpusDirect,
+                hasFfmpeg,
+                errors,
+            });
+            if (extraDirect.stream) {
+                return { stream: extraDirect.stream, poToken: initialPoToken };
+            }
+            if (extraDirect.botCheckHits >= 1) {
+                markYoutubeBotFlagged();
+            }
         }
     }
 
+    if (Date.now() >= deadline) {
+        return { stream: null, poToken: initialPoToken };
+    }
+
     const poToken = initialPoToken || (await mintYouTubePoToken(videoId));
-    for (const clientName of DEFAULT_INNERTUBE_PO_TOKEN_CLIENTS) {
-        const { result } = await tryYoutubeiClient(yt, videoId, clientName, {
-            poToken,
-            preferOpusDirect,
-            hasFfmpeg,
-            errors,
-        });
-        if (result) return { stream: result, poToken };
+    if (Date.now() >= deadline) {
+        return { stream: null, poToken };
+    }
+
+    const poBatch = await raceYoutubeiClients(yt, videoId, DEFAULT_INNERTUBE_PO_TOKEN_CLIENTS, {
+        poToken,
+        preferOpusDirect,
+        hasFfmpeg,
+        errors,
+    });
+    if (poBatch.stream) {
+        return { stream: poBatch.stream, poToken };
     }
 
     return { stream: null, poToken };
@@ -1426,14 +1490,14 @@ async function discoverInvidiousInstances() {
     try {
         const res = await fetch("https://api.invidious.io/instances.json?pretty=0&sort_by=health", {
             headers: { "User-Agent": DESKTOP_CHROME_UA, Accept: "application/json" },
-            signal: AbortSignal.timeout(4000),
+            signal: AbortSignal.timeout(3500),
         });
         if (res.ok) {
             const list = await res.json();
             if (Array.isArray(list)) {
                 const healthy = list
                     .map((entry) => entry?.[1])
-                    .filter((meta) => meta?.type === "https" && meta?.api === true && meta?.uri)
+                    .filter((meta) => meta?.type === "https" && meta?.api === true && meta?.uri && meta?.monitor?.down !== true)
                     .map((meta) => {
                         try {
                             return assertSafeHttpUrl(meta.uri).replace(/\/+$/, "");
@@ -1442,7 +1506,7 @@ async function discoverInvidiousInstances() {
                         }
                     })
                     .filter(Boolean)
-                    .slice(0, 8);
+                    .slice(0, 6);
                 if (healthy.length > 0) {
                     cachedInvidiousInstances = healthy;
                     cachedInvidiousAt = Date.now();
@@ -1598,7 +1662,7 @@ async function trySinglePipedInstance(base, videoId, preferOpusDirect) {
     throw new Error("All audio streams failed");
 }
 
-async function openPipedOrInvidiousStream(videoId, { preferOpusDirect, errors }) {
+async function openPipedOrInvidiousStream(videoId, { preferOpusDirect, errors, deadline = Date.now() + 12000 }) {
     const configuredInvidious = parseInstanceList(process.env.INVIDIOUS_INSTANCES, null);
     const configuredPiped = parseInstanceList(process.env.PIPED_INSTANCES, null);
 
@@ -1614,29 +1678,43 @@ async function openPipedOrInvidiousStream(videoId, { preferOpusDirect, errors })
 
     const invidiousList = invidiousDisabled
         ? []
-        : [...new Set([...(configuredInvidious || []), ...liveInv, ...DEFAULT_INVIDIOUS_INSTANCES])];
+        : [...new Set([...(configuredInvidious || []), ...liveInv, ...DEFAULT_INVIDIOUS_INSTANCES])].slice(0, 6);
     const pipedList = pipedDisabled
         ? []
-        : [...new Set([...(configuredPiped || []), ...livePiped, ...DEFAULT_PIPED_INSTANCES])];
+        : [...new Set([...(configuredPiped || []), ...livePiped, ...DEFAULT_PIPED_INSTANCES])].slice(0, 4);
 
-    // Prefer Invidious (&local=true server-side audio proxy) first in parallel batches of 3
-    for (let i = 0; i < invidiousList.length; i += 3) {
-        const batch = invidiousList.slice(i, i + 3);
+    // Race batches of Invidious (&local=true proxy) + Piped simultaneously within deadline
+    for (let round = 0; round < 2 && Date.now() < deadline; round++) {
+        const invBatch = invidiousList.slice(round * 3, round * 3 + 3);
+        const pipedBatch = pipedList.slice(round * 2, round * 2 + 2);
+        if (!invBatch.length && !pipedBatch.length) break;
+
+        let won = false;
+        const wrapRace = (fn) =>
+            fn().then((res) => {
+                if (won) {
+                    try {
+                        if (res?.inputStream && !res.inputStream.destroyed) res.inputStream.destroy();
+                        res?.cleanupExtras?.();
+                    } catch {
+                        // Ignore
+                    }
+                    throw new Error("Superseded by faster edge");
+                }
+                won = true;
+                return res;
+            });
+
+        const racers = [
+            ...invBatch.map((base) => wrapRace(() => trySingleInvidiousInstance(base, videoId, preferOpusDirect))),
+            ...pipedBatch.map((base) => wrapRace(() => trySinglePipedInstance(base, videoId, preferOpusDirect))),
+        ];
+
         try {
-            return await Promise.any(batch.map((base) => trySingleInvidiousInstance(base, videoId, preferOpusDirect)));
+            return await Promise.any(racers);
         } catch (aggErr) {
             const firstErr = aggErr?.errors?.[0]?.message || aggErr?.message || "failed";
-            errors.push(`invidious: ${firstErr}`);
-        }
-    }
-
-    for (let i = 0; i < pipedList.length; i += 3) {
-        const batch = pipedList.slice(i, i + 3);
-        try {
-            return await Promise.any(batch.map((base) => trySinglePipedInstance(base, videoId, preferOpusDirect)));
-        } catch (aggErr) {
-            const firstErr = aggErr?.errors?.[0]?.message || aggErr?.message || "failed";
-            errors.push(`piped: ${firstErr}`);
+            errors.push(`invidious/piped: ${firstErr}`);
         }
     }
 
@@ -1727,6 +1805,8 @@ async function openTrackStream(track, options = {}) {
     }
 
     const errors = [];
+    const budgetMs = Math.max(8000, Number(options.streamBudgetMs || 22000));
+    const deadline = Date.now() + budgetMs;
     const criteriaList = preferOpusDirect
         ? [
               { hasAudio: true, hasVideo: false, container: "webm", audioCodec: "opus", isLive: false },
@@ -1747,7 +1827,7 @@ async function openTrackStream(track, options = {}) {
             format,
             ...(useSourceSeek ? { startTimeMs } : {}),
         });
-        const inputStream = await waitForReadableFirstBytes(rawStream, 9000);
+        const inputStream = await waitForReadableFirstBytes(rawStream, 7000);
         return {
             inputStream,
             directUrl: null,
@@ -1756,23 +1836,35 @@ async function openTrackStream(track, options = {}) {
         };
     };
 
-    // Tier 1A: @distube/ytdl-core VisionOS (fast path, no player.js solver needed)
-    let sawBotCheck = false;
-    try {
-        return await tryYtdlInstance(getStreamYtdlClient(), "ytdl-core", false);
-    } catch (err) {
-        const msg = err?.message || String(err);
-        sawBotCheck = /not a bot|login_required|sign in/i.test(msg);
-        errors.push(`ytdl-core: ${msg}`);
-        Logger.debug(`[DirectYouTube] Tier 1A stream failed (${videoId}): ${msg}`);
+    // Tier 1A: @distube/ytdl-core VisionOS (skip immediately if VPS IP is already known bot-flagged)
+    let sawBotCheck = isYoutubeBotFlagged();
+    if (!sawBotCheck) {
+        try {
+            return await tryYtdlInstance(getStreamYtdlClient(), "ytdl-core", false);
+        } catch (err) {
+            const msg = err?.message || String(err);
+            if (/not a bot|login_required|sign in/i.test(msg)) {
+                sawBotCheck = true;
+                markYoutubeBotFlagged();
+            }
+            errors.push(`ytdl-core: ${msg}`);
+            Logger.debug(`[DirectYouTube] Tier 1A stream failed (${videoId}): ${msg}`);
+        }
     }
 
-    // Tier 1B: @distube/ytdl-core BotGuard PO-Token path (Mweb / WebMusic / Tv / WebEmbedded)
-    if (sawBotCheck || process.env.YOUTUBE_COOKIE) {
+    // Tier 1B: @distube/ytdl-core BotGuard PO-Token path (skip if player solver recently broke or budget low)
+    const solverRecentlyFailed = Date.now() < ytPlayerSolverFailedUntil;
+    if ((sawBotCheck || process.env.YOUTUBE_COOKIE) && !solverRecentlyFailed && Date.now() + 6000 < deadline) {
         try {
             return await tryYtdlInstance(getBotGuardYtdlClient(), "ytdl-botguard", true);
         } catch (err) {
             const msg = err?.message || String(err);
+            if (/could not prepare player|player_solve_failed|could not load player/i.test(msg)) {
+                ytPlayerSolverFailedUntil = Date.now() + PLAYER_SOLVER_FAIL_TTL_MS;
+            }
+            if (/not a bot|login_required|sign in/i.test(msg)) {
+                markYoutubeBotFlagged();
+            }
             errors.push(`ytdl-pot: ${msg}`);
             Logger.debug(`[DirectYouTube] Tier 1B BotGuard path failed (${videoId}): ${msg}`);
         }
@@ -1780,39 +1872,53 @@ async function openTrackStream(track, options = {}) {
 
     // Tier 2: youtubei.js multi-client rotation + BotGuard PO Token clients
     let mintedPoToken = null;
-    try {
-        const ytJsOutcome = await openYoutubeiMultiClientStream(videoId, {
-            preferOpusDirect,
-            hasFfmpeg,
-            errors,
-        });
-        mintedPoToken = ytJsOutcome?.poToken || null;
-        if (ytJsOutcome?.stream) {
-            return ytJsOutcome.stream;
+    if (Date.now() + 2000 < deadline) {
+        try {
+            const ytJsDeadline = Math.min(deadline, Date.now() + 10500);
+            const ytJsOutcome = await openYoutubeiMultiClientStream(videoId, {
+                preferOpusDirect,
+                hasFfmpeg,
+                errors,
+                deadline: ytJsDeadline,
+            });
+            mintedPoToken = ytJsOutcome?.poToken || null;
+            if (ytJsOutcome?.stream) {
+                return ytJsOutcome.stream;
+            }
+        } catch (err) {
+            errors.push(`youtubei: ${err?.message || err}`);
         }
-    } catch (err) {
-        errors.push(`youtubei: ${err?.message || err}`);
     }
 
     // Tier 3: Parallel Invidious (&local=true server-side audio proxy) & Piped edge fallback
-    const edgeResult = await openPipedOrInvidiousStream(videoId, { preferOpusDirect, errors });
-    if (edgeResult) {
-        return edgeResult;
+    if (Date.now() + 1500 < deadline) {
+        const edgeDeadline = Math.min(deadline, Date.now() + 8000);
+        const edgeResult = await openPipedOrInvidiousStream(videoId, {
+            preferOpusDirect,
+            errors,
+            deadline: edgeDeadline,
+        });
+        if (edgeResult) {
+            return edgeResult;
+        }
     }
 
     // Tier 4: External Video-to-MP3 / Cobalt v10 audio converter fallback
     const canonicalWatchUrl = `https://www.youtube.com/watch?v=${videoId}`;
-    const converterResult = await openExternalAudioConverterStream(canonicalWatchUrl, {
-        preferOpusDirect,
-        errors,
-    });
-    if (converterResult) {
-        return converterResult;
+    if (Date.now() + 1500 < deadline) {
+        const converterResult = await openExternalAudioConverterStream(canonicalWatchUrl, {
+            preferOpusDirect,
+            errors,
+            budgetMs: Math.min(8000, Math.max(3000, deadline - Date.now())),
+        });
+        if (converterResult) {
+            return converterResult;
+        }
     }
 
     // Tier 5: yt-dlp CLI fallback (if installed) with BotGuard PO token & cookies
     const ytdlpCmd = resolveYtDlpBinary();
-    if (ytdlpCmd) {
+    if (ytdlpCmd && Date.now() + 1500 < deadline) {
         try {
             const extractorArg = mintedPoToken
                 ? `youtube:player_client=mweb,web_embedded,android_vr;po_token=mweb.gvs+${mintedPoToken}`
@@ -1846,7 +1952,7 @@ async function openTrackStream(track, options = {}) {
                 windowsHide: true,
                 stdio: ["ignore", "pipe", "pipe"],
             });
-            const inputStream = await waitForReadableFirstBytes(proc.stdout, 15000);
+            const inputStream = await waitForReadableFirstBytes(proc.stdout, Math.min(10000, Math.max(3500, deadline - Date.now())));
             return {
                 inputStream,
                 directUrl: null,
@@ -1866,8 +1972,13 @@ async function openTrackStream(track, options = {}) {
         }
     }
 
-    const dedupErrors = [...new Set(errors)].slice(0, 8).join(" | ");
-    throw new Error(`Unable to open YouTube audio stream (${dedupErrors})`);
+    if (errors.some((e) => /not a bot|login_required|sign in/i.test(e))) {
+        markYoutubeBotFlagged();
+    }
+
+    const dedupErrors = [...new Set(errors)].slice(0, 8).join(" | ") || (sawBotCheck ? "bot-check" : "stream timeout");
+    const ffmpegHint = hasFfmpeg ? "" : " [FFmpeg missing]";
+    throw new Error(`Unable to open YouTube audio stream${ffmpegHint} (${dedupErrors})`);
 }
 
 module.exports = {
@@ -1881,6 +1992,9 @@ module.exports = {
     getInnertubeClient,
     ensureYoutubeJsEvaluator,
     mintYouTubePoToken,
+    isYoutubeBotFlagged,
+    markYoutubeBotFlagged,
+    _resetYoutubeHealthForTest,
 };
 
 /**

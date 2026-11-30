@@ -105,7 +105,7 @@ async function enqueueSingleTrackAndRespond(client, interaction, track) {
         userId: interaction.user?.id,
         command: "play",
         waitForTrackStart: true,
-        timeoutMs: client.config?.lavalinkEnabled ? 9000 : 35000,
+        timeoutMs: client.config?.lavalinkEnabled ? 9000 : 45000,
     });
 
     if (!outcome.ok) {
@@ -214,7 +214,7 @@ async function enqueuePlaylistAndRespond(client, interaction, searchResult) {
             userId: interaction.user?.id,
             command: "play_playlist",
             waitForTrackStart: true,
-            timeoutMs: client.config?.lavalinkEnabled ? 9000 : 35000,
+            timeoutMs: client.config?.lavalinkEnabled ? 9000 : 45000,
         });
 
         if (!outcome.ok) {

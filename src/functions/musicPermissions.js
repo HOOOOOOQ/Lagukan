@@ -5,6 +5,7 @@ const { cleanupStalePlayerIfDisconnected, clearManualDisconnect, getGuildPlayer 
 const { getAnyConnectedNode, waitForNodeSessionReady, getCachedNodeCapabilities } = require("./nodeHealthManager.js");
 const { serializeTrack } = require("./musicSourceResolver.js");
 const { getPremiumAccess } = require("./premiumSystem.js");
+const { resolveFfmpegBinary } = require("./directAudio/audioPipeline.js");
 const Logger = require("../utils/logger");
 
 const MAX_HISTORY_ITEMS = 50;
@@ -360,7 +361,7 @@ async function startPlayerIfIdle(client, player, options = {}) {
     );
     const waitForStart = Boolean(options.waitForTrackStart && hasLiveWsNode);
     const timeoutMs = isDirectEngine
-        ? Math.max(35000, Number(options.timeoutMs || 35000))
+        ? Math.max(45000, Number(options.timeoutMs || 45000))
         : Math.max(1500, Number(options.timeoutMs || 9000));
 
     if (!waitForStart) {
@@ -436,10 +437,11 @@ async function startPlayerIfIdle(client, player, options = {}) {
                 !isDirectEngine && nodeCaps?.daveCapable === false
                     ? " (Connected Lavalink node is < v4.2.0 without Discord DAVE E2EE support — upgrade Lavalink to v4.2.2+)"
                     : "";
+            const ffmpegReady = isDirectEngine ? Boolean(resolveFfmpegBinary()) : true;
             finish({
                 ok: false,
                 error: isDirectEngine
-                    ? "Timed out waiting for direct audio stream to start. Check FFmpeg & YouTube network connectivity."
+                    ? `Timed out waiting for direct audio stream to start (FFmpeg=${ffmpegReady ? "ready" : "MISSING"}). Check YouTube/network connectivity or set YOUTUBE_COOKIE / COBALT_API_URL.`
                     : `Timed out waiting for Lavalink audio stream to start${daveHint}. Check Lavalink audio source plugins & UDP voice connectivity.`,
             });
         }, timeoutMs);

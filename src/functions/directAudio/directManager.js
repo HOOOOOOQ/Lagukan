@@ -496,6 +496,12 @@ class DirectPlayer {
             .replace(/^(?:unknown|unknown artist|direct audio)$/i, "")
             .trim();
 
+        const escapedAuthor = cleanAuthor ? cleanAuthor.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") : "";
+        const compareTitle =
+            escapedAuthor && new RegExp(`^${escapedAuthor}\\s*[-–:]\\s+`, "i").test(cleanTitle)
+                ? cleanTitle.replace(new RegExp(`^${escapedAuthor}\\s*[-–:]\\s+`, "i"), "").trim()
+                : cleanTitle;
+
         const titleIncludesAuthor =
             cleanAuthor && cleanTitle.toLowerCase().includes(cleanAuthor.toLowerCase());
         const primaryQuery =
@@ -515,10 +521,10 @@ class DirectPlayer {
         const nonYtFound = settled.slice(0, 2).some(
             (r) => r.status === "fulfilled" && Array.isArray(r.value?.tracks) && r.value.tracks.length > 0,
         );
-        if (!nonYtFound && cleanTitle !== primaryQuery) {
+        if (!nonYtFound && compareTitle !== primaryQuery) {
             const titleOnlySettled = await Promise.allSettled(
                 ["soundcloud", "audius"].map((engine) =>
-                    this.manager.search(cleanTitle, { requester: track.requester, engine, limit: 5 }).catch(() => null),
+                    this.manager.search(compareTitle, { requester: track.requester, engine, limit: 5 }).catch(() => null),
                 ),
             );
             settled.push(...titleOnlySettled);
@@ -539,7 +545,7 @@ class DirectPlayer {
 
                 let score = scoreReplacementCandidate(
                     {
-                        title: cleanTitle,
+                        title: compareTitle,
                         author: cleanAuthor,
                         duration: track.duration,
                         isrc: track.isrc,
@@ -629,6 +635,7 @@ class DirectPlayer {
                 opened = await streamOpener(resolved, {
                     startTimeMs: seekMs,
                     preferOpusDirect: !hasFfmpeg,
+                    ...(emitTrackStart ? { streamBudgetMs: 20000 } : {}),
                 });
             } catch (primaryErr) {
                 if (generation !== this._playbackGeneration || this.state === STATE_DESTROYED || this.sudoDestroy || !emitTrackStart) {

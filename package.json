@@ -72,6 +72,7 @@
     },
     "homepage": "https://github.com/HOOOOOOQ/Lagukan#readme",
     "optionalDependencies": {
+        "@ffmpeg-installer/ffmpeg": "^1.1.0",
         "ffmpeg-static": "^5.3.0"
     }
 }
