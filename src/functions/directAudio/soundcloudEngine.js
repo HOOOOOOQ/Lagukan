@@ -208,44 +208,60 @@ async function discoverSoundCloudClientId(forceRefresh = false) {
         const triedIds = new Set();
         let bestUnverifiedCandidate = null;
 
-        for (const scriptUrl of orderedScripts) {
-            try {
-                const jsRes = await fetchFn(scriptUrl, {
+        const probeCandidateId = async (candidate) => {
+            const probeRes = await fetchFn(
+                `https://api-v2.soundcloud.com/search/tracks?q=a&limit=1&client_id=${encodeURIComponent(candidate)}`,
+                {
                     headers: SC_WEB_HEADERS,
-                    signal: AbortSignal.timeout(6000),
-                });
-                if (!jsRes.ok) continue;
-                const jsText = await jsRes.text();
+                    signal: AbortSignal.timeout(4500),
+                },
+            );
+            if (probeRes.ok) {
+                return candidate;
+            }
+            if (probeRes.status !== 401 && probeRes.status !== 403 && !bestUnverifiedCandidate) {
+                bestUnverifiedCandidate = candidate;
+            }
+            throw new Error(`Probe HTTP ${probeRes.status}`);
+        };
+
+        for (let i = 0; i < orderedScripts.length; i += 4) {
+            const batch = orderedScripts.slice(i, i + 4);
+            const texts = await Promise.all(
+                batch.map(async (scriptUrl) => {
+                    try {
+                        const jsRes = await fetchFn(scriptUrl, {
+                            headers: SC_WEB_HEADERS,
+                            signal: AbortSignal.timeout(5500),
+                        });
+                        return jsRes.ok ? await jsRes.text() : "";
+                    } catch {
+                        return "";
+                    }
+                }),
+            );
+
+            const batchCandidates = [];
+            for (const jsText of texts) {
+                if (!jsText) continue;
                 const idMatches = jsText.matchAll(/client_id\s*[:=]\s*["']([a-zA-Z0-9_-]{20,45})["']/g);
                 for (const m of idMatches) {
                     const candidate = m?.[1];
                     if (!candidate || triedIds.has(candidate)) continue;
                     triedIds.add(candidate);
-
-                    try {
-                        const probeRes = await fetchFn(
-                            `https://api-v2.soundcloud.com/search/tracks?q=a&limit=1&client_id=${encodeURIComponent(candidate)}`,
-                            {
-                                headers: SC_WEB_HEADERS,
-                                signal: AbortSignal.timeout(5000),
-                            },
-                        );
-                        if (probeRes.ok) {
-                            cachedClientId = candidate;
-                            cachedClientIdAt = Date.now();
-                            return cachedClientId;
-                        }
-                        if (probeRes.status !== 401 && probeRes.status !== 403 && !bestUnverifiedCandidate) {
-                            bestUnverifiedCandidate = candidate;
-                        }
-                    } catch {
-                        if (!bestUnverifiedCandidate) {
-                            bestUnverifiedCandidate = candidate;
-                        }
-                    }
+                    batchCandidates.push(candidate);
                 }
-            } catch {
-                // Try next asset script
+            }
+
+            if (batchCandidates.length > 0) {
+                try {
+                    const validId = await Promise.any(batchCandidates.map((cand) => probeCandidateId(cand)));
+                    cachedClientId = validId;
+                    cachedClientIdAt = Date.now();
+                    return cachedClientId;
+                } catch {
+                    // Continue checking remaining asset scripts
+                }
             }
         }
 
@@ -405,6 +421,39 @@ async function searchSoundCloudTracks(query, options = {}) {
     return { playlistName: undefined, tracks: [], type: RainlinkSearchResultType.SEARCH };
 }
 
+async function expandShortSoundCloudUrl(targetUrl, fetchFn) {
+    try {
+        const headRes = await fetchFn(targetUrl, {
+            method: "HEAD",
+            redirect: "follow",
+            headers: SC_WEB_HEADERS,
+            signal: AbortSignal.timeout(5000),
+        });
+        if (headRes.url && headRes.url !== targetUrl && !headRes.url.includes("on.soundcloud.com")) {
+            return assertSafeExternalHttpUrl(headRes.url);
+        }
+        if (!headRes.ok || headRes.url === targetUrl) {
+            const getRes = await fetchFn(targetUrl, {
+                method: "GET",
+                redirect: "follow",
+                headers: SC_WEB_HEADERS,
+                signal: AbortSignal.timeout(5000),
+            });
+            try {
+                await getRes.body?.cancel();
+            } catch {
+                // Ignore
+            }
+            if (getRes.url) {
+                return assertSafeExternalHttpUrl(getRes.url);
+            }
+        }
+    } catch (err) {
+        Logger.debug(`[DirectSoundCloud] Short link resolve failed: ${err?.message || err}`);
+    }
+    return targetUrl;
+}
+
 async function resolveSoundCloudUrl(rawUrl, options = {}) {
     const requester = options.requester;
     const maxTracks = Math.min(Math.max(Number.parseInt(process.env.MAX_PLAYLIST_TRACKS || "500", 10) || 500, 20), 1000);
@@ -413,20 +462,7 @@ async function resolveSoundCloudUrl(rawUrl, options = {}) {
     // Safely resolve on.soundcloud.com short links
     const parsedMeta = parseSoundCloudUrl(targetUrl);
     if (parsedMeta?.isShortLink) {
-        try {
-            const fetchFn = getFetch();
-            const res = await fetchFn(targetUrl, {
-                method: "HEAD",
-                redirect: "follow",
-                headers: SC_WEB_HEADERS,
-                signal: AbortSignal.timeout(5000),
-            });
-            if (res.url) {
-                targetUrl = assertSafeExternalHttpUrl(res.url);
-            }
-        } catch (err) {
-            Logger.debug(`[DirectSoundCloud] Short link resolve failed: ${err?.message || err}`);
-        }
+        targetUrl = await expandShortSoundCloudUrl(targetUrl, getFetch());
     }
 
     // Tier 1: Pure Node.js SoundCloud v2 /resolve API
@@ -619,19 +655,7 @@ async function resolveSoundCloudTrackMeta(track, targetUrl, trackId, errors) {
     // Resolve on.soundcloud.com short links first if needed
     const parsedMeta = parseSoundCloudUrl(resolvedUrl);
     if (parsedMeta?.isShortLink) {
-        try {
-            const headRes = await fetchFn(resolvedUrl, {
-                method: "HEAD",
-                redirect: "follow",
-                headers: SC_WEB_HEADERS,
-                signal: AbortSignal.timeout(5000),
-            });
-            if (headRes.url) {
-                resolvedUrl = assertSafeExternalHttpUrl(headRes.url);
-            }
-        } catch {
-            // Keep original URL
-        }
+        resolvedUrl = await expandShortSoundCloudUrl(resolvedUrl, fetchFn);
     }
 
     // 1. Try numeric track ID via v2 /tracks/:id
@@ -674,16 +698,21 @@ async function resolveSoundCloudTrackMeta(track, targetUrl, trackId, errors) {
     }
 
     // 4. Last-resort SoundCloud search fallback by title/author when cached ID/permalink expired (404)
-    const cleanTitle = String(track?.title || "").trim();
+    const cleanTitle = String(track?.title || "")
+        .replace(/\((?:official|lyric|lyrics|audio|video|music video|visualizer|hd|hq|4k|explicit)[^)]*\)/gi, " ")
+        .replace(/\[(?:official|lyric|lyrics|audio|video|music video|visualizer|hd|hq|4k|explicit)[^\]]*\]/gi, " ")
+        .replace(/\s+/g, " ")
+        .trim();
     const cleanAuthor = String(track?.author || "")
         .replace(/ - Topic$/i, "")
+        .replace(/VEVO$/i, "")
         .replace(/^(?:unknown|unknown artist|soundcloud artist)$/i, "")
         .trim();
     if (cleanTitle && cleanTitle !== "SoundCloud Track") {
-        const q = [cleanAuthor, cleanTitle].filter(Boolean).join(" ").trim();
+        const titleIncludesAuthor = cleanAuthor && cleanTitle.toLowerCase().includes(cleanAuthor.toLowerCase());
+        const q = cleanAuthor && !titleIncludesAuthor ? `${cleanAuthor} ${cleanTitle}` : cleanTitle;
         try {
-            const clientId = await discoverSoundCloudClientId(false);
-            const { data } = await scApiGetJson(
+            const { data, clientId } = await scApiGetJson(
                 (cid) =>
                     `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&client_id=${encodeURIComponent(cid)}&limit=8&linked_partitioning=1`,
             );

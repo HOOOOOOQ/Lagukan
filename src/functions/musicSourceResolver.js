@@ -2,6 +2,7 @@ const { RainlinkTrack, RainlinkSearchResultType } = require("rainlink");
 const { getAnyConnectedNode, nodeSupportsSource } = require("./nodeHealthManager.js");
 const { PLAYER_STATE_DESTROYED, isGuildManuallyDisconnected, isGuildLeavingInProgress } = require("./voiceSessionManager.js");
 const { scoreReplacementCandidate, interleaveMixedTracks } = require("./directAudio/multiSourceEngine.js");
+const { isYoutubeBotFlagged } = require("./directAudio/youtubeEngine.js");
 const Logger = require("../utils/logger");
 
 const MAX_QUERY_LENGTH = 500;
@@ -353,14 +354,22 @@ function createMetadataBackedTrack(metadata, requester, driverId = "lavalink/v4/
             }
         }
 
-        const enginePrefixes = [
-            { prefix: "ytsearch", label: "youtube", source: "youtube" },
-            { prefix: "ytmsearch", label: "youtubeMusic", source: "youtubeMusic" },
-            { prefix: "scsearch", label: "soundcloud", source: "soundcloud" },
-            ...(player.node?.isDirect || nodeSupportsSource(player.node, "audius") === true
-                ? [{ prefix: "ausearch", label: "audius", source: "audius" }]
-                : []),
-        ];
+        const directBotFlagged = Boolean(player.node?.isDirect && isYoutubeBotFlagged());
+        const enginePrefixes = directBotFlagged
+            ? [
+                  { prefix: "scsearch", label: "soundcloud", source: "soundcloud" },
+                  { prefix: "ausearch", label: "audius", source: "audius" },
+                  { prefix: "ytsearch", label: "youtube", source: "youtube" },
+                  { prefix: "ytmsearch", label: "youtubeMusic", source: "youtubeMusic" },
+              ]
+            : [
+                  { prefix: "ytsearch", label: "youtube", source: "youtube" },
+                  { prefix: "ytmsearch", label: "youtubeMusic", source: "youtubeMusic" },
+                  { prefix: "scsearch", label: "soundcloud", source: "soundcloud" },
+                  ...(player.node?.isDirect || nodeSupportsSource(player.node, "audius") === true
+                      ? [{ prefix: "ausearch", label: "audius", source: "audius" }]
+                      : []),
+              ];
 
         let bestMatch = null;
         let bestScore = -999;
@@ -376,7 +385,7 @@ function createMetadataBackedTrack(metadata, requester, driverId = "lavalink/v4/
 
             const candidates = Array.isArray(res?.tracks) ? res.tracks.slice(0, 8) : [];
             for (const candidate of candidates) {
-                const score = scoreReplacementCandidate(
+                let score = scoreReplacementCandidate(
                     {
                         title: cleanTitle,
                         author: cleanAuthor,
@@ -385,6 +394,9 @@ function createMetadataBackedTrack(metadata, requester, driverId = "lavalink/v4/
                     },
                     candidate,
                 );
+                if (directBotFlagged && engine.source !== "youtube" && engine.source !== "youtubeMusic" && score >= 20) {
+                    score += 24;
+                }
 
                 if (score > bestScore) {
                     bestScore = score;
@@ -1092,7 +1104,10 @@ async function smartSearch(client, rawInput, options = {}) {
                     const meta = await oembed.json();
                     if (meta?.title) {
                         const fallbackQuery = [meta.author_name?.replace(/ - Topic$/i, ""), meta.title].filter(Boolean).join(" - ");
-                        for (const engine of ["youtube", "soundcloud", "youtubeMusic"]) {
+                        const fallbackEngines = activeNode.isDirect
+                            ? ["youtube", "soundcloud", "audius", "youtubeMusic"]
+                            : ["youtube", "soundcloud", "youtubeMusic"];
+                        for (const engine of fallbackEngines) {
                             const fbRes = await client.rainlink.search(fallbackQuery, { requester, engine }).catch(() => null);
                             if (fbRes?.tracks?.length) {
                                 return {

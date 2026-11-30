@@ -57,6 +57,14 @@ function resolveFfmpegBinary(force = false) {
     } catch {
         // ffmpeg-static is optional (e.g. Android Termux uses system pkg ffmpeg)
     }
+    try {
+        const ffmpegInstaller = require("@ffmpeg-installer/ffmpeg");
+        if (typeof ffmpegInstaller?.path === "string" && ffmpegInstaller.path) {
+            candidates.push(ffmpegInstaller.path);
+        }
+    } catch {
+        // @ffmpeg-installer/ffmpeg is optional
+    }
     candidates.push("ffmpeg", "avconv", "./ffmpeg");
 
     for (const cmd of candidates) {

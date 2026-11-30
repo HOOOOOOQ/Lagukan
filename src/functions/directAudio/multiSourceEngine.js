@@ -1,5 +1,5 @@
 const { RainlinkTrack, RainlinkSearchResultType } = require("rainlink");
-const { searchTracks } = require("./youtubeEngine.js");
+const { isYoutubeBotFlagged, searchTracks } = require("./youtubeEngine.js");
 const { searchSoundCloudTracks } = require("./soundcloudEngine.js");
 const { searchAudiusTracks } = require("./openMusicProviders.js");
 const Logger = require("../../utils/logger");
@@ -165,12 +165,13 @@ function createCatalogMirrorTrack(meta, requester) {
         let bestMatch = null;
         let bestScore = -999;
         let bestEngine = null;
+        const ytBotFlagged = isYoutubeBotFlagged();
 
         settled.forEach((res, idx) => {
             if (res.status !== "fulfilled") return;
             const list = Array.isArray(res.value?.tracks) ? res.value.tracks.slice(0, 6) : [];
             for (const cand of list) {
-                const score = scoreReplacementCandidate(
+                let score = scoreReplacementCandidate(
                     {
                         title: cleanTitle,
                         author: cleanAuthor,
@@ -179,6 +180,10 @@ function createCatalogMirrorTrack(meta, requester) {
                     },
                     cand,
                 );
+                const candSrc = String(cand.source || engines[idx] || "").toLowerCase();
+                if (ytBotFlagged && candSrc !== "youtube" && candSrc !== "youtubemusic" && score >= 15) {
+                    score += 24;
+                }
                 if (score > bestScore) {
                     bestScore = score;
                     bestMatch = cand;
@@ -439,14 +444,24 @@ async function searchMixedTracks(rawQuery, options = {}) {
           ? () => searchOverride(cleanQuery, { ...options, engine: "audius", limit: 4, requester })
           : () => searchAudiusTracks(cleanQuery, { limit: 4, requester });
 
-    const jobs = [
-        { name: "spotify", run: searchSp },
-        { name: "youtube", run: () => searchYouTube("youtube") },
-        { name: "soundcloud", run: searchSc },
-        { name: "youtubeMusic", run: () => searchYouTube("youtubeMusic") },
-        { name: "deezer", run: searchDz },
-        { name: "audius", run: searchAu },
-    ];
+    const jobs =
+        !searchOverride && isYoutubeBotFlagged()
+            ? [
+                  { name: "spotify", run: searchSp },
+                  { name: "soundcloud", run: searchSc },
+                  { name: "audius", run: searchAu },
+                  { name: "deezer", run: searchDz },
+                  { name: "youtube", run: () => searchYouTube("youtube") },
+                  { name: "youtubeMusic", run: () => searchYouTube("youtubeMusic") },
+              ]
+            : [
+                  { name: "spotify", run: searchSp },
+                  { name: "youtube", run: () => searchYouTube("youtube") },
+                  { name: "soundcloud", run: searchSc },
+                  { name: "youtubeMusic", run: () => searchYouTube("youtubeMusic") },
+                  { name: "deezer", run: searchDz },
+                  { name: "audius", run: searchAu },
+              ];
 
     const settled = await Promise.allSettled(
         jobs.map((job) => runWithTimeout(Promise.resolve().then(() => job.run()), DEFAULT_SOURCE_TIMEOUT_MS)),

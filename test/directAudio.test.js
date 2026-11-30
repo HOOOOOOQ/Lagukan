@@ -10,13 +10,17 @@ const {
     FILTER_PRESETS,
     buildFfmpegFilterArgs,
     clampVolumeRatio,
+    resolveFfmpegBinary,
     waitForReadableFirstBytes,
 } = require("../src/functions/directAudio/audioPipeline.js");
 const {
     createDirectTrack,
     encodeDirectToken,
     ensureYoutubeJsEvaluator,
+    isYoutubeBotFlagged,
+    markYoutubeBotFlagged,
     parseYoutubeUrl,
+    _resetYoutubeHealthForTest,
 } = require("../src/functions/directAudio/youtubeEngine.js");
 const {
     discoverSoundCloudClientId,
@@ -1317,4 +1321,123 @@ test("DirectPlayer strips Official Music Video noise and falls back to Audius wh
     assert.equal(trackStartEvents[0].pluginInfo.resolvedVia, "audius");
     assert.ok(searchQueriesSeen.some((s) => s.startsWith("audius:") && !s.includes("Official Music Video") && !s.includes("VEVO")));
     await player.destroy();
+});
+
+test("resolveFfmpegBinary detects bundled FFmpeg binary cleanly via @ffmpeg-installer/ffmpeg", () => {
+    const ffmpegPath = resolveFfmpegBinary(true);
+    assert.ok(ffmpegPath && typeof ffmpegPath === "string");
+});
+
+test("createCatalogMirrorTrack prefers playable SoundCloud/Audius mirror when VPS IP is bot-flagged on YouTube", async () => {
+    _resetYoutubeHealthForTest();
+    markYoutubeBotFlagged(60_000);
+    assert.equal(isYoutubeBotFlagged(), true);
+
+    try {
+        const track = createMetadataBackedTrack(
+            {
+                identifier: "sp-99",
+                title: "Hope",
+                author: "NF",
+                duration: 210000,
+                uri: "https://open.spotify.com/track/sp99",
+                originalSource: "spotify",
+            },
+            { id: "u-1" },
+            "direct/voice",
+        );
+
+        const ytCand = createDirectTrack(
+            {
+                identifier: "yt-99",
+                title: "Hope",
+                author: "NF",
+                duration: 210000,
+                uri: "https://www.youtube.com/watch?v=yt999999999",
+                sourceName: "youtube",
+            },
+            { id: "u-1" },
+        );
+        const scCand = createDirectTrack(
+            {
+                identifier: "sc-99",
+                title: "Hope",
+                author: "NF",
+                duration: 210000,
+                uri: "https://soundcloud.com/nfrealmusic/hope",
+                sourceName: "soundcloud",
+            },
+            { id: "u-1" },
+        );
+
+        const fakePlayer = {
+            node: { isDirect: true, driver: { id: "direct/voice" } },
+            search: async (q) => {
+                if (q.startsWith("directSearch=scsearch:")) return { tracks: [scCand] };
+                if (q.startsWith("directSearch=ytsearch:")) return { tracks: [ytCand] };
+                return { tracks: [] };
+            },
+        };
+
+        await track.resolver(fakePlayer);
+        assert.equal(track.realUri, "https://soundcloud.com/nfrealmusic/hope");
+        assert.equal(track.pluginInfo.resolvedVia, "soundcloud");
+    } finally {
+        _resetYoutubeHealthForTest();
+    }
+});
+
+test("soundcloudEngine falls back from HEAD 405 to GET when resolving on.soundcloud.com short links", async () => {
+    _resetClientIdCacheForTest();
+    const validCid = "ShortLinkValidClient1234567890";
+
+    setScFetchForTest(async (url, init) => {
+        const str = String(url);
+        if (str === "https://on.soundcloud.com/abc123") {
+            if (init?.method === "HEAD") {
+                return new Response("", { status: 405 });
+            }
+            return {
+                ok: true,
+                status: 200,
+                url: "https://soundcloud.com/artist/short-expanded",
+                body: { cancel: async () => {} },
+            };
+        }
+        if (str === "https://soundcloud.com/") {
+            return new Response(`<script src="https://a-v2.sndcdn.com/assets/app.js"></script>`, { status: 200 });
+        }
+        if (str.includes("app.js")) {
+            return new Response(`client_id:"${validCid}"`, { status: 200 });
+        }
+        if (str.includes("/search/tracks") && str.includes(validCid)) {
+            return Response.json({ collection: [] });
+        }
+        if (str.includes("/resolve?url=https%3A%2F%2Fsoundcloud.com%2Fartist%2Fshort-expanded")) {
+            return Response.json({
+                kind: "track",
+                id: 888,
+                title: "Short Expanded",
+                duration: 180000,
+                permalink_url: "https://soundcloud.com/artist/short-expanded",
+                user: { username: "Artist" },
+                media: {
+                    transcodings: [
+                        { url: "https://api-v2.soundcloud.com/media/888", format: { protocol: "progressive" } },
+                    ],
+                },
+            });
+        }
+        return new Response("Not found", { status: 404 });
+    });
+
+    try {
+        const res = await resolveSoundCloudUrl("https://on.soundcloud.com/abc123", { requester: { id: "u-1" } });
+        assert.equal(res.tracks.length, 1);
+        assert.equal(res.tracks[0].identifier, "888");
+        assert.equal(res.tracks[0].title, "Short Expanded");
+    } finally {
+        setScFetchForTest(null);
+        _resetClientIdCacheForTest();
+    }
 });

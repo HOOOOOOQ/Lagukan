@@ -101,7 +101,7 @@ async function discoverPublicCobaltEndpoints() {
             const filtered = list
                 .filter((item) => {
                     if (!item?.api || item.online === false) return false;
-                    if (item.info?.auth === true) return false;
+                    if (item.info?.auth === true || item.turnstile === true || item.info?.turnstile === true) return false;
                     const ytOk = item.services?.youtube;
                     if (ytOk === false) return false;
                     return true;
@@ -172,38 +172,68 @@ async function querySingleCobaltEndpoint(endpoint, videoUrl, { preferOpusDirect,
         headers.Authorization = `${scheme} ${apiKey}`;
     }
 
-    const res = await fetchFn(`${safeEndpoint}/`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
+    const requestBodyCandidates = [
+        {
             url: videoUrl,
             downloadMode: "audio",
             audioFormat: preferOpusDirect ? "opus" : "mp3",
             audioBitrate: "128",
             alwaysProxy: true,
-        }),
-        signal: AbortSignal.timeout(6500),
-    });
+        },
+        {
+            url: videoUrl,
+            downloadMode: "audio",
+            audioFormat: preferOpusDirect ? "opus" : "mp3",
+            audioBitrate: "128",
+        },
+    ];
 
-    if (!res.ok) {
-        throw new Error(`Cobalt HTTP ${res.status}`);
+    let lastErr = null;
+    for (const payload of requestBodyCandidates) {
+        try {
+            const res = await fetchFn(`${safeEndpoint}/`, {
+                method: "POST",
+                headers,
+                body: JSON.stringify(payload),
+                signal: AbortSignal.timeout(5500),
+            });
+
+            if (!res.ok) {
+                const errText = await res.text().catch(() => "");
+                const err = new Error(`Cobalt HTTP ${res.status}${errText ? `: ${errText.slice(0, 80)}` : ""}`);
+                lastErr = err;
+                if (res.status === 400 && payload.alwaysProxy) continue;
+                throw err;
+            }
+
+            const json = await res.json();
+            const status = String(json?.status || "").toLowerCase();
+            if (status === "error") {
+                const code = json?.error?.code || "Cobalt returned error";
+                const err = new Error(code);
+                lastErr = err;
+                if (payload.alwaysProxy && /proxy|disabled|codec|invalid/i.test(String(code))) continue;
+                throw err;
+            }
+
+            const candidateUrl =
+                json?.url ||
+                (Array.isArray(json?.tunnel) ? json.tunnel[0] : null) ||
+                (Array.isArray(json?.picker) ? json.picker.find((p) => p?.url)?.url : null);
+            if (!candidateUrl) {
+                throw new Error(`Cobalt returned status "${status || "unknown"}" without audio URL`);
+            }
+
+            return await openAudioResponseStream(candidateUrl, fetchFn);
+        } catch (err) {
+            lastErr = err;
+            if (!payload.alwaysProxy || !/HTTP 400|proxy|disabled|codec/i.test(err?.message || "")) {
+                throw err;
+            }
+        }
     }
 
-    const json = await res.json();
-    const status = String(json?.status || "").toLowerCase();
-    if (status === "error") {
-        throw new Error(json?.error?.code || "Cobalt returned error");
-    }
-
-    const candidateUrl =
-        json?.url ||
-        (Array.isArray(json?.tunnel) ? json.tunnel[0] : null) ||
-        (Array.isArray(json?.picker) ? json.picker.find((p) => p?.url)?.url : null);
-    if (!candidateUrl) {
-        throw new Error(`Cobalt returned status "${status || "unknown"}" without audio URL`);
-    }
-
-    return openAudioResponseStream(candidateUrl, fetchFn);
+    throw lastErr || new Error("Cobalt request failed");
 }
 
 async function queryCustomMp3Api(templateUrl, videoUrl, fetchFn) {
@@ -253,6 +283,8 @@ async function queryCustomMp3Api(templateUrl, videoUrl, fetchFn) {
 async function openExternalAudioConverterStream(videoUrl, options = {}) {
     const preferOpusDirect = Boolean(options.preferOpusDirect);
     const errors = Array.isArray(options.errors) ? options.errors : [];
+    const budgetMs = Math.max(3000, Number(options.budgetMs || 12000));
+    const deadline = Date.now() + budgetMs;
     const fetchFn = getFetch();
 
     // 1. User-configured generic YouTube-to-MP3 API endpoint (if provided)
@@ -265,20 +297,22 @@ async function openExternalAudioConverterStream(videoUrl, options = {}) {
         }
     }
 
+    if (Date.now() >= deadline) return null;
+
     // 2. Configured Cobalt instance(s) + public community Cobalt directory
     const configured = [
         ...parseConfiguredEndpoints(process.env.COBALT_API_URL),
         ...parseConfiguredEndpoints(process.env.COBALT_INSTANCES),
     ];
     const discovered = await discoverPublicCobaltEndpoints();
-    const endpoints = [...new Set([...configured, ...discovered])];
+    const endpoints = [...new Set([...configured, ...discovered])].slice(0, 6);
     const apiKey = String(process.env.COBALT_API_KEY || "").trim() || null;
 
     if (!endpoints.length) {
         return null;
     }
 
-    for (let i = 0; i < endpoints.length; i += 3) {
+    for (let i = 0; i < endpoints.length && Date.now() < deadline; i += 3) {
         const batch = endpoints.slice(i, i + 3);
         try {
             return await Promise.any(
