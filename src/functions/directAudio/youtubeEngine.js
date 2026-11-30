@@ -2,7 +2,7 @@ const ChildProcess = require("child_process");
 const vm = require("vm");
 const { Readable } = require("stream");
 const { RainlinkTrack, RainlinkSearchResultType } = require("rainlink");
-const { Ytdl, Client, Quality, SearchType, chooseFormat, parseVideoId, parsePlaylistId } = require("@distube/ytdl-core");
+const { Ytdl, Client, Quality, SearchType, chooseFormat, createPoTokenProvider, parseVideoId, parsePlaylistId } = require("@distube/ytdl-core");
 const { Innertube, Platform, Constants, Log } = require("youtubei.js");
 const yts = require("yt-search");
 const { resolveYtDlpBinary, waitForReadableFirstBytes } = require("./audioPipeline.js");
@@ -12,42 +12,113 @@ const {
     resolveSoundCloudUrl,
     openSoundCloudStream,
 } = require("./soundcloudEngine.js");
+const {
+    openAudiusStream,
+    resolveBandcampUrl,
+    openBandcampStream,
+} = require("./openMusicProviders.js");
+const { openExternalAudioConverterStream } = require("./externalConverter.js");
 const Logger = require("../../utils/logger");
 
 const VIDEO_INFO_CACHE_TTL_MS = 120 * 1000;
 const MAX_VIDEO_CACHE_ENTRIES = 60;
+const INSTANCE_CACHE_TTL_MS = 30 * 60 * 1000;
 const RANGED_CHUNK_SIZE = 8 * 1024 * 1024;
 const DESKTOP_CHROME_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
 
-const DEFAULT_INNERTUBE_CLIENT_ORDER = [
+const DEFAULT_INNERTUBE_DIRECT_CLIENTS = [
     "ANDROID_VR",
     "IOS",
     "VISIONOS",
     "TV_EMBEDDED",
-    "WEB_EMBEDDED",
     "ANDROID",
     "YTMUSIC_ANDROID",
-    "TV",
+];
+
+const DEFAULT_INNERTUBE_PO_TOKEN_CLIENTS = [
+    "MWEB",
+    "WEB_EMBEDDED",
     "WEB",
+    "YTMUSIC",
+    "TV",
 ];
 
 const DEFAULT_PIPED_INSTANCES = [
     "https://pipedapi.kavin.rocks",
     "https://pipedapi.adminforge.de",
     "https://api.piped.private.coffee",
+    "https://pipedapi.in.projectsegfau.lt",
+    "https://pipedapi.ducks.party",
 ];
 
 const DEFAULT_INVIDIOUS_INSTANCES = [
     "https://inv.nadeko.net",
     "https://invidious.nerdvpn.de",
+    "https://yewtu.be",
+    "https://invidious.protokolla.fi",
+    "https://iv.melmac.space",
 ];
 
 const videoInfoCache = new Map();
 let sharedDiscoveryYtdl = null;
 let sharedStreamYtdl = null;
+let sharedBotGuardYtdl = null;
 let sharedInnertubePromise = null;
+let sharedPoTokenProviderPromise = null;
+let cachedProxyFetch = undefined;
+let cachedInvidiousInstances = null;
+let cachedInvidiousAt = 0;
+let cachedPipedInstances = null;
+let cachedPipedAt = 0;
 let evaluatorRegistered = false;
+
+function getProxyFetch() {
+    if (cachedProxyFetch !== undefined) {
+        return cachedProxyFetch;
+    }
+    const proxyUrl = String(
+        process.env.YOUTUBE_PROXY || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || "",
+    ).trim();
+    if (!proxyUrl || !/^https?:\/\//i.test(proxyUrl)) {
+        cachedProxyFetch = null;
+        return null;
+    }
+    try {
+        const { ProxyAgent, fetch: undiciFetch } = require("undici");
+        const dispatcher = new ProxyAgent(proxyUrl);
+        cachedProxyFetch = (url, init = {}) => undiciFetch(url, { ...init, dispatcher });
+        return cachedProxyFetch;
+    } catch (err) {
+        Logger.debug(`[DirectYouTube] ProxyAgent initialization skipped: ${err?.message || err}`);
+        cachedProxyFetch = null;
+        return null;
+    }
+}
+
+async function mintYouTubePoToken(videoId) {
+    if (!videoId || String(process.env.YOUTUBE_PO_TOKEN_ENABLED || "").toLowerCase() === "false") {
+        return null;
+    }
+    try {
+        if (!sharedPoTokenProviderPromise) {
+            const proxyFetch = getProxyFetch();
+            sharedPoTokenProviderPromise = createPoTokenProvider({
+                timeoutMs: 12000,
+                ...(proxyFetch ? { fetch: proxyFetch } : {}),
+            }).catch((err) => {
+                sharedPoTokenProviderPromise = null;
+                throw err;
+            });
+        }
+        const provider = await sharedPoTokenProviderPromise;
+        const token = await provider({ contentBinding: String(videoId) });
+        return typeof token === "string" && token.length > 0 ? token : null;
+    } catch (err) {
+        Logger.debug(`[DirectYouTube] BotGuard PO token mint failed (${videoId}): ${err?.message || err}`);
+        return null;
+    }
+}
 
 function isPrivateHost(hostname) {
     if (!hostname) return true;
@@ -155,13 +226,32 @@ function ensureYoutubeJsEvaluator() {
     };
 }
 
+function readYoutubeCookieConfig() {
+    const raw = String(process.env.YOUTUBE_COOKIE || "").trim();
+    if (!raw) return undefined;
+    if ((raw.endsWith(".txt") || raw.startsWith("/") || raw.startsWith("./")) && !raw.includes(";")) {
+        try {
+            const fs = require("fs");
+            if (fs.existsSync(raw)) {
+                const text = fs.readFileSync(raw, "utf8").trim();
+                if (text) return text;
+            }
+        } catch {
+            // Fall back to raw string
+        }
+    }
+    return raw;
+}
+
 function getYtdlClient() {
     if (!sharedDiscoveryYtdl) {
-        const cookie = String(process.env.YOUTUBE_COOKIE || "").trim() || undefined;
+        const cookie = readYoutubeCookieConfig();
+        const proxyFetch = getProxyFetch();
         sharedDiscoveryYtdl = new Ytdl({
             country: String(process.env.YOUTUBE_COUNTRY || "US").trim() || "US",
             lang: String(process.env.YOUTUBE_LANG || "en").trim() || "en",
             cookie,
+            ...(proxyFetch ? { fetch: proxyFetch } : {}),
             clients: cookie ? [Client.VisionOS, Client.WebEmbedded, Client.Tv] : [Client.VisionOS],
             timeoutMs: 12000,
         });
@@ -171,13 +261,15 @@ function getYtdlClient() {
 
 function getStreamYtdlClient() {
     if (!sharedStreamYtdl) {
-        const cookie = String(process.env.YOUTUBE_COOKIE || "").trim() || undefined;
+        const cookie = readYoutubeCookieConfig();
+        const proxyFetch = getProxyFetch();
         const enableSolver = String(process.env.YOUTUBE_ENABLE_YTDL_SOLVER || "").trim().toLowerCase() === "true";
         const clients = cookie || enableSolver ? [Client.VisionOS, Client.WebEmbedded, Client.Tv] : [Client.VisionOS];
         sharedStreamYtdl = new Ytdl({
             country: String(process.env.YOUTUBE_COUNTRY || "US").trim() || "US",
             lang: String(process.env.YOUTUBE_LANG || "en").trim() || "en",
             cookie,
+            ...(proxyFetch ? { fetch: proxyFetch } : {}),
             clients,
             timeoutMs: 12000,
         });
@@ -185,16 +277,47 @@ function getStreamYtdlClient() {
     return sharedStreamYtdl;
 }
 
+function getBotGuardYtdlClient() {
+    if (!sharedBotGuardYtdl) {
+        const cookie = readYoutubeCookieConfig();
+        const proxyFetch = getProxyFetch();
+        const clients = cookie
+            ? [Client.Mweb, Client.WebMusic, Client.Tv, Client.WebEmbedded, Client.WebCreator]
+            : [Client.Mweb, Client.WebMusic, Client.Tv, Client.WebEmbedded];
+        sharedBotGuardYtdl = new Ytdl({
+            country: String(process.env.YOUTUBE_COUNTRY || "US").trim() || "US",
+            lang: String(process.env.YOUTUBE_LANG || "en").trim() || "en",
+            cookie,
+            ...(proxyFetch ? { fetch: proxyFetch } : {}),
+            getPoToken: async (req) => {
+                const token = await mintYouTubePoToken(req?.contentBinding);
+                if (!token) throw new Error("PO token unavailable");
+                return token;
+            },
+            clients,
+            timeoutMs: 12000,
+        });
+    }
+    return sharedBotGuardYtdl;
+}
+
 async function getInnertubeClient() {
     ensureYoutubeJsEvaluator();
     if (!sharedInnertubePromise) {
+        const rawCookie = readYoutubeCookieConfig();
+        const headerCookie = rawCookie && !rawCookie.includes("\n") ? rawCookie : undefined;
+        const proxyFetch = getProxyFetch();
         sharedInnertubePromise = Innertube.create({
             generate_session_locally: true,
+            ...(headerCookie ? { cookie: headerCookie } : {}),
+            ...(proxyFetch ? { fetch: proxyFetch } : {}),
         })
             .catch(() =>
                 Innertube.create({
                     generate_session_locally: true,
                     retrieve_player: false,
+                    ...(headerCookie ? { cookie: headerCookie } : {}),
+                    ...(proxyFetch ? { fetch: proxyFetch } : {}),
                 }),
             )
             .catch((err) => {
@@ -889,8 +1012,12 @@ async function resolveUrl(rawUrl, options = {}) {
         return resolveSoundCloudUrl(url, { requester });
     }
 
-    // 3. Bandcamp URLs via yt-dlp when available
+    // 3. Bandcamp URLs (pure Node.js data-tralbum + yt-dlp fallback)
     if (/^https?:\/\/[a-z0-9-]+\.bandcamp\.com\//i.test(url)) {
+        const bcRes = await resolveBandcampUrl(url, { requester });
+        if (bcRes?.tracks?.length > 0) {
+            return bcRes;
+        }
         const maxTracks = Math.min(Math.max(Number.parseInt(process.env.MAX_PLAYLIST_TRACKS || "500", 10) || 500, 20), 1000);
         const raw = await runYtDlpJson(["--flat-playlist", "--dump-single-json", "--playlist-end", String(maxTracks), "--no-warnings", url]);
         if (raw) {
@@ -984,6 +1111,19 @@ function getClientStreamHeaders(clientName) {
         case "ANDROID":
         case "YTMUSIC_ANDROID":
             return { "User-Agent": Constants.CLIENTS.ANDROID.USER_AGENT };
+        case "MWEB":
+            return {
+                ...Constants.STREAM_HEADERS,
+                "User-Agent":
+                    "Mozilla/5.0 (iPad; CPU OS 16_7_10 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1",
+            };
+        case "YTMUSIC":
+            return {
+                ...Constants.STREAM_HEADERS,
+                "User-Agent": DESKTOP_CHROME_UA,
+                Referer: "https://music.youtube.com/",
+                Origin: "https://music.youtube.com",
+            };
         case "TV":
         case "TV_EMBEDDED":
             return { ...Constants.STREAM_HEADERS, "User-Agent": Constants.CLIENTS.TV.USER_AGENT };
@@ -1013,8 +1153,12 @@ function createRangedHttpStream(streamUrl, { headers = {}, contentLength = 0, fe
                 redirect: "follow",
                 signal: controller.signal,
             });
+            const ctype = String(res.headers?.get?.("content-type") || "").toLowerCase();
             if (!res.ok || !res.body) {
                 throw new Error(`HTTP ${res.status} from audio CDN`);
+            }
+            if (ctype.includes("text/html") || ctype.includes("application/json") || ctype.includes("text/plain")) {
+                throw new Error(`Invalid audio CDN content-type: ${ctype}`);
             }
             const reader = res.body.getReader();
             while (true) {
@@ -1113,90 +1257,158 @@ function pickYoutubeiAudioFormat(info, preferOpusDirect, hasFfmpeg) {
     );
 }
 
-async function openYoutubeiMultiClientStream(videoId, { preferOpusDirect, hasFfmpeg, errors }) {
+async function tryYoutubeiClient(yt, videoId, clientName, { poToken, preferOpusDirect, hasFfmpeg, errors }) {
+    try {
+        const info = await yt.getBasicInfo(videoId, {
+            client: clientName,
+            ...(poToken ? { po_token: poToken } : {}),
+        });
+        const status = info?.playability_status?.status;
+        if (status && status !== "OK") {
+            const reason = info?.playability_status?.reason || status;
+            errors.push(`youtubei(${clientName}): ${reason}`);
+            return {
+                result: null,
+                botCheck: /not a bot|login_required|sign in/i.test(String(reason)),
+            };
+        }
+
+        const isLive = Boolean(info?.basic_info?.is_live);
+        const hlsUrl = info?.streaming_data?.hls_manifest_url;
+        if ((isLive || !info?.streaming_data?.adaptive_formats?.length) && hlsUrl && hasFfmpeg) {
+            const safeHls = assertSafeHttpUrl(hlsUrl);
+            const probe = await fetch(safeHls, {
+                headers: getClientStreamHeaders(clientName),
+                signal: AbortSignal.timeout(6000),
+            });
+            if (probe.ok) {
+                return {
+                    result: {
+                        inputStream: null,
+                        directUrl: safeHls,
+                        alreadySeekedInSource: false,
+                        cleanupExtras: null,
+                    },
+                    botCheck: false,
+                };
+            }
+        }
+
+        const format = pickYoutubeiAudioFormat(info, preferOpusDirect, hasFfmpeg);
+        if (!format) {
+            errors.push(`youtubei(${clientName}): no audio format`);
+            return { result: null, botCheck: false };
+        }
+
+        let decipheredUrl = "";
+        try {
+            decipheredUrl = await format.decipher(yt.session.player);
+        } catch (decErr) {
+            if (format.url && !format.signature_cipher && !format.cipher) {
+                decipheredUrl = format.url;
+            } else {
+                throw decErr;
+            }
+        }
+
+        if (!decipheredUrl) {
+            errors.push(`youtubei(${clientName}): empty format url`);
+            return { result: null, botCheck: false };
+        }
+
+        if (poToken) {
+            try {
+                const parsed = new URL(decipheredUrl);
+                if (parsed.searchParams.get("sabr") !== "1" && !parsed.searchParams.has("pot")) {
+                    parsed.searchParams.set("pot", poToken);
+                    decipheredUrl = parsed.toString();
+                }
+            } catch {
+                // Keep original URL
+            }
+        }
+
+        const streamUrl = assertSafeHttpUrl(decipheredUrl);
+        const headers = getClientStreamHeaders(clientName);
+        const rawStream = createRangedHttpStream(streamUrl, {
+            headers,
+            contentLength: format.content_length || 0,
+            fetchFn: yt.session?.http?.fetch_function || globalThis.fetch,
+        });
+        const inputStream = await waitForReadableFirstBytes(rawStream, 9000);
+        return {
+            result: {
+                inputStream,
+                directUrl: null,
+                alreadySeekedInSource: false,
+                cleanupExtras: null,
+            },
+            botCheck: false,
+        };
+    } catch (err) {
+        const msg = err?.message || String(err);
+        errors.push(`youtubei(${clientName}): ${msg}`);
+        return {
+            result: null,
+            botCheck: /not a bot|login_required|sign in/i.test(msg),
+        };
+    }
+}
+
+async function openYoutubeiMultiClientStream(videoId, { preferOpusDirect, hasFfmpeg, errors, initialPoToken = null }) {
     const yt = await getInnertubeClient();
     const customOrder = String(process.env.YOUTUBE_INNERTUBE_CLIENTS || "")
         .split(",")
         .map((c) => c.trim().toUpperCase())
         .filter(Boolean);
-    const clients = customOrder.length > 0 ? customOrder : DEFAULT_INNERTUBE_CLIENT_ORDER;
 
-    for (const clientName of clients) {
-        try {
-            const info = await yt.getBasicInfo(videoId, { client: clientName });
-            const status = info?.playability_status?.status;
-            if (status && status !== "OK") {
-                const reason = info?.playability_status?.reason || status;
-                errors.push(`youtubei(${clientName}): ${reason}`);
-                continue;
-            }
-
-            const isLive = Boolean(info?.basic_info?.is_live);
-            const hlsUrl = info?.streaming_data?.hls_manifest_url;
-            if ((isLive || !info?.streaming_data?.adaptive_formats?.length) && hlsUrl && hasFfmpeg) {
-                const safeHls = assertSafeHttpUrl(hlsUrl);
-                const probe = await fetch(safeHls, {
-                    headers: getClientStreamHeaders(clientName),
-                    signal: AbortSignal.timeout(6000),
-                });
-                if (probe.ok) {
-                    return {
-                        inputStream: null,
-                        directUrl: safeHls,
-                        alreadySeekedInSource: false,
-                        cleanupExtras: null,
-                    };
-                }
-            }
-
-            const format = pickYoutubeiAudioFormat(info, preferOpusDirect, hasFfmpeg);
-            if (!format) {
-                errors.push(`youtubei(${clientName}): no audio format`);
-                continue;
-            }
-
-            let decipheredUrl = "";
-            try {
-                decipheredUrl = await format.decipher(yt.session.player);
-            } catch (decErr) {
-                if (format.url && !format.signature_cipher && !format.cipher) {
-                    decipheredUrl = format.url;
-                } else {
-                    throw decErr;
-                }
-            }
-
-            if (!decipheredUrl) {
-                errors.push(`youtubei(${clientName}): empty format url`);
-                continue;
-            }
-
-            const streamUrl = assertSafeHttpUrl(decipheredUrl);
-            const headers = getClientStreamHeaders(clientName);
-            const rawStream = createRangedHttpStream(streamUrl, {
-                headers,
-                contentLength: format.content_length || 0,
-                fetchFn: yt.session?.http?.fetch_function || globalThis.fetch,
+    if (customOrder.length > 0) {
+        for (const clientName of customOrder) {
+            const { result } = await tryYoutubeiClient(yt, videoId, clientName, {
+                poToken: initialPoToken,
+                preferOpusDirect,
+                hasFfmpeg,
+                errors,
             });
-            const inputStream = await waitForReadableFirstBytes(rawStream, 10000);
-            return {
-                inputStream,
-                directUrl: null,
-                alreadySeekedInSource: false,
-                cleanupExtras: null,
-            };
-        } catch (err) {
-            errors.push(`youtubei(${clientName}): ${err?.message || err}`);
+            if (result) return { stream: result, poToken: initialPoToken };
+        }
+        return { stream: null, poToken: initialPoToken };
+    }
+
+    let botCheckHits = 0;
+    for (const clientName of DEFAULT_INNERTUBE_DIRECT_CLIENTS) {
+        const { result, botCheck } = await tryYoutubeiClient(yt, videoId, clientName, {
+            poToken: initialPoToken,
+            preferOpusDirect,
+            hasFfmpeg,
+            errors,
+        });
+        if (result) return { stream: result, poToken: initialPoToken };
+        if (botCheck) {
+            botCheckHits += 1;
+            // Fast-fail direct unauthenticated clients once the VPS IP is confirmed bot-flagged
+            if (botCheckHits >= 2) break;
         }
     }
 
-    return null;
+    const poToken = initialPoToken || (await mintYouTubePoToken(videoId));
+    for (const clientName of DEFAULT_INNERTUBE_PO_TOKEN_CLIENTS) {
+        const { result } = await tryYoutubeiClient(yt, videoId, clientName, {
+            poToken,
+            preferOpusDirect,
+            hasFfmpeg,
+            errors,
+        });
+        if (result) return { stream: result, poToken };
+    }
+
+    return { stream: null, poToken };
 }
 
 function parseInstanceList(envVal, defaults) {
     const raw = String(envVal || "").trim();
     if (raw.toLowerCase() === "disabled" || raw.toLowerCase() === "none" || raw === "false") {
-        return [];
+        return null;
     }
     if (raw) {
         return raw
@@ -1207,86 +1419,224 @@ function parseInstanceList(envVal, defaults) {
     return defaults;
 }
 
-async function openPipedOrInvidiousStream(videoId, { preferOpusDirect, errors }) {
-    const pipedInstances = parseInstanceList(process.env.PIPED_INSTANCES, DEFAULT_PIPED_INSTANCES);
-    const invidiousInstances = parseInstanceList(process.env.INVIDIOUS_INSTANCES, DEFAULT_INVIDIOUS_INSTANCES);
-
-    for (const base of pipedInstances) {
-        try {
-            const safeBase = assertSafeHttpUrl(base).replace(/\/+$/, "");
-            const res = await fetch(`${safeBase}/streams/${encodeURIComponent(videoId)}`, {
-                headers: { "User-Agent": DESKTOP_CHROME_UA, Accept: "application/json" },
-                signal: AbortSignal.timeout(4000),
-            });
-            if (!res.ok) continue;
-            const data = await res.json();
-            const streams = Array.isArray(data?.audioStreams) ? data.audioStreams : [];
-            const candidates = streams
-                .filter((s) => s?.url && !s.videoOnly)
-                .sort((a, b) => {
-                    if (preferOpusDirect) {
-                        const aOpus = /opus/i.test(String(a.codec || a.mimeType || "")) ? 1 : 0;
-                        const bOpus = /opus/i.test(String(b.codec || b.mimeType || "")) ? 1 : 0;
-                        if (aOpus !== bOpus) return bOpus - aOpus;
-                    }
-                    return Number(b.bitrate || 0) - Number(a.bitrate || 0);
-                });
-
-            for (const cand of candidates.slice(0, 2)) {
-                try {
-                    const streamUrl = assertSafeHttpUrl(cand.url);
-                    const rawStream = createRangedHttpStream(streamUrl, {
-                        headers: { "User-Agent": DESKTOP_CHROME_UA },
-                    });
-                    const inputStream = await waitForReadableFirstBytes(rawStream, 8000);
-                    return {
-                        inputStream,
-                        directUrl: null,
-                        alreadySeekedInSource: false,
-                        cleanupExtras: null,
-                    };
-                } catch {
-                    // Try next audio stream
+async function discoverInvidiousInstances() {
+    if (cachedInvidiousInstances && Date.now() - cachedInvidiousAt < INSTANCE_CACHE_TTL_MS) {
+        return cachedInvidiousInstances;
+    }
+    try {
+        const res = await fetch("https://api.invidious.io/instances.json?pretty=0&sort_by=health", {
+            headers: { "User-Agent": DESKTOP_CHROME_UA, Accept: "application/json" },
+            signal: AbortSignal.timeout(4000),
+        });
+        if (res.ok) {
+            const list = await res.json();
+            if (Array.isArray(list)) {
+                const healthy = list
+                    .map((entry) => entry?.[1])
+                    .filter((meta) => meta?.type === "https" && meta?.api === true && meta?.uri)
+                    .map((meta) => {
+                        try {
+                            return assertSafeHttpUrl(meta.uri).replace(/\/+$/, "");
+                        } catch {
+                            return null;
+                        }
+                    })
+                    .filter(Boolean)
+                    .slice(0, 8);
+                if (healthy.length > 0) {
+                    cachedInvidiousInstances = healthy;
+                    cachedInvidiousAt = Date.now();
+                    return healthy;
                 }
             }
-        } catch (err) {
-            errors.push(`piped(${base}): ${err?.message || err}`);
+        }
+    } catch {
+        // Fall back to curated defaults
+    }
+    return [];
+}
+
+async function discoverPipedInstances() {
+    if (cachedPipedInstances && Date.now() - cachedPipedAt < INSTANCE_CACHE_TTL_MS) {
+        return cachedPipedInstances;
+    }
+    try {
+        const res = await fetch("https://piped-instances.kavin.rocks/", {
+            headers: { "User-Agent": DESKTOP_CHROME_UA, Accept: "application/json" },
+            signal: AbortSignal.timeout(4000),
+        });
+        if (res.ok) {
+            const list = await res.json();
+            if (Array.isArray(list)) {
+                const healthy = list
+                    .filter((item) => item?.api_url && Number(item.uptime_7d || 0) >= 80)
+                    .sort((a, b) => Number(b.uptime_7d || 0) - Number(a.uptime_7d || 0))
+                    .map((item) => {
+                        try {
+                            return assertSafeHttpUrl(item.api_url).replace(/\/+$/, "");
+                        } catch {
+                            return null;
+                        }
+                    })
+                    .filter(Boolean)
+                    .slice(0, 8);
+                if (healthy.length > 0) {
+                    cachedPipedInstances = healthy;
+                    cachedPipedAt = Date.now();
+                    return healthy;
+                }
+            }
+        }
+    } catch {
+        // Fall back to curated defaults
+    }
+    return [];
+}
+
+async function trySingleInvidiousInstance(base, videoId, preferOpusDirect = false) {
+    const safeBase = assertSafeHttpUrl(base).replace(/\/+$/, "");
+    const res = await fetch(`${safeBase}/api/v1/videos/${encodeURIComponent(videoId)}`, {
+        headers: { "User-Agent": DESKTOP_CHROME_UA, Accept: "application/json" },
+        signal: AbortSignal.timeout(4500),
+    });
+    if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    const formats = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
+    const muxedFormats = !preferOpusDirect && Array.isArray(data?.formatStreams) ? data.formatStreams : [];
+    const audioCandidates = formats
+        .filter((f) => (f?.itag || f?.url) && String(f.type || "").startsWith("audio/"))
+        .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
+    const candidates =
+        audioCandidates.length > 0
+            ? audioCandidates
+            : muxedFormats.filter((f) => f?.itag || f?.url);
+
+    if (!candidates.length) {
+        throw new Error("No audio formats");
+    }
+
+    for (const cand of candidates.slice(0, 2)) {
+        // Prefer Invidious server-proxied stream (&local=true) so the VPS IP never hits googlevideo.com directly!
+        const urlsToTry = [];
+        if (cand.itag) {
+            urlsToTry.push(
+                `${safeBase}/latest_version?id=${encodeURIComponent(videoId)}&itag=${encodeURIComponent(cand.itag)}&local=true`,
+            );
+        }
+        if (cand.url) {
+            urlsToTry.push(cand.url);
+        }
+
+        for (const candidateUrl of urlsToTry) {
+            try {
+                const streamUrl = assertSafeHttpUrl(candidateUrl);
+                const rawStream = createRangedHttpStream(streamUrl, {
+                    headers: { "User-Agent": DESKTOP_CHROME_UA },
+                });
+                const inputStream = await waitForReadableFirstBytes(rawStream, 6500);
+                return {
+                    inputStream,
+                    directUrl: null,
+                    alreadySeekedInSource: false,
+                    cleanupExtras: null,
+                };
+            } catch {
+                // Try direct URL or next format
+            }
         }
     }
 
-    for (const base of invidiousInstances) {
-        try {
-            const safeBase = assertSafeHttpUrl(base).replace(/\/+$/, "");
-            const res = await fetch(`${safeBase}/api/v1/videos/${encodeURIComponent(videoId)}`, {
-                headers: { "User-Agent": DESKTOP_CHROME_UA, Accept: "application/json" },
-                signal: AbortSignal.timeout(4000),
-            });
-            if (!res.ok) continue;
-            const data = await res.json();
-            const formats = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
-            const candidates = formats
-                .filter((f) => f?.url && String(f.type || "").startsWith("audio/"))
-                .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
+    throw new Error("All audio streams failed");
+}
 
-            for (const cand of candidates.slice(0, 2)) {
-                try {
-                    const streamUrl = assertSafeHttpUrl(cand.url);
-                    const rawStream = createRangedHttpStream(streamUrl, {
-                        headers: { "User-Agent": DESKTOP_CHROME_UA },
-                    });
-                    const inputStream = await waitForReadableFirstBytes(rawStream, 8000);
-                    return {
-                        inputStream,
-                        directUrl: null,
-                        alreadySeekedInSource: false,
-                        cleanupExtras: null,
-                    };
-                } catch {
-                    // Try next format
-                }
+async function trySinglePipedInstance(base, videoId, preferOpusDirect) {
+    const safeBase = assertSafeHttpUrl(base).replace(/\/+$/, "");
+    const res = await fetch(`${safeBase}/streams/${encodeURIComponent(videoId)}`, {
+        headers: { "User-Agent": DESKTOP_CHROME_UA, Accept: "application/json" },
+        signal: AbortSignal.timeout(4500),
+    });
+    if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    const streams = Array.isArray(data?.audioStreams) ? data.audioStreams : [];
+    const candidates = streams
+        .filter((s) => s?.url && !s.videoOnly)
+        .sort((a, b) => {
+            if (preferOpusDirect) {
+                const aOpus = /opus/i.test(String(a.codec || a.mimeType || "")) ? 1 : 0;
+                const bOpus = /opus/i.test(String(b.codec || b.mimeType || "")) ? 1 : 0;
+                if (aOpus !== bOpus) return bOpus - aOpus;
             }
-        } catch (err) {
-            errors.push(`invidious(${base}): ${err?.message || err}`);
+            return Number(b.bitrate || 0) - Number(a.bitrate || 0);
+        });
+
+    if (!candidates.length) {
+        throw new Error("No audio streams");
+    }
+
+    for (const cand of candidates.slice(0, 2)) {
+        try {
+            const streamUrl = assertSafeHttpUrl(cand.url);
+            const rawStream = createRangedHttpStream(streamUrl, {
+                headers: { "User-Agent": DESKTOP_CHROME_UA },
+            });
+            const inputStream = await waitForReadableFirstBytes(rawStream, 6500);
+            return {
+                inputStream,
+                directUrl: null,
+                alreadySeekedInSource: false,
+                cleanupExtras: null,
+            };
+        } catch {
+            // Try next format
+        }
+    }
+
+    throw new Error("All audio streams failed");
+}
+
+async function openPipedOrInvidiousStream(videoId, { preferOpusDirect, errors }) {
+    const configuredInvidious = parseInstanceList(process.env.INVIDIOUS_INSTANCES, null);
+    const configuredPiped = parseInstanceList(process.env.PIPED_INSTANCES, null);
+
+    const invidiousDisabled =
+        String(process.env.INVIDIOUS_INSTANCES || "").trim().toLowerCase().match(/^(disabled|none|false)$/) !== null;
+    const pipedDisabled =
+        String(process.env.PIPED_INSTANCES || "").trim().toLowerCase().match(/^(disabled|none|false)$/) !== null;
+
+    const [liveInv, livePiped] = await Promise.all([
+        invidiousDisabled || configuredInvidious ? Promise.resolve([]) : discoverInvidiousInstances(),
+        pipedDisabled || configuredPiped ? Promise.resolve([]) : discoverPipedInstances(),
+    ]);
+
+    const invidiousList = invidiousDisabled
+        ? []
+        : [...new Set([...(configuredInvidious || []), ...liveInv, ...DEFAULT_INVIDIOUS_INSTANCES])];
+    const pipedList = pipedDisabled
+        ? []
+        : [...new Set([...(configuredPiped || []), ...livePiped, ...DEFAULT_PIPED_INSTANCES])];
+
+    // Prefer Invidious (&local=true server-side audio proxy) first in parallel batches of 3
+    for (let i = 0; i < invidiousList.length; i += 3) {
+        const batch = invidiousList.slice(i, i + 3);
+        try {
+            return await Promise.any(batch.map((base) => trySingleInvidiousInstance(base, videoId, preferOpusDirect)));
+        } catch (aggErr) {
+            const firstErr = aggErr?.errors?.[0]?.message || aggErr?.message || "failed";
+            errors.push(`invidious: ${firstErr}`);
+        }
+    }
+
+    for (let i = 0; i < pipedList.length; i += 3) {
+        const batch = pipedList.slice(i, i + 3);
+        try {
+            return await Promise.any(batch.map((base) => trySinglePipedInstance(base, videoId, preferOpusDirect)));
+        } catch (aggErr) {
+            const firstErr = aggErr?.errors?.[0]?.message || aggErr?.message || "failed";
+            errors.push(`piped: ${firstErr}`);
         }
     }
 
@@ -1297,12 +1647,13 @@ async function openPipedOrInvidiousStream(videoId, { preferOpusDirect, errors })
  * Opens an audio stream for playback on `@discordjs/voice`.
  * Automatically cascades across:
  *   - Direct HTTP/HLS streams (source=http)
- *   - Pure Node.js SoundCloud v2 engine (source=soundcloud)
+ *   - Pure Node.js SoundCloud v2, Audius, and Bandcamp engines
  *   - YouTube multi-tier pipeline:
- *       1. `@distube/ytdl-core` (VisionOS playerless client first — avoids broken player.js)
- *       2. `youtubei.js` multi-client rotation (`ANDROID_VR`, `IOS`, `VISIONOS`, `TV_EMBEDDED`, `WEB_EMBEDDED`, ...)
- *       3. Piped / Invidious public edge audio fallback
- *       4. `yt-dlp` CLI fallback (if installed)
+ *       1. `@distube/ytdl-core` (VisionOS fast path + Mweb/WebMusic/Tv BotGuard PO-Token path)
+ *       2. `youtubei.js` multi-client rotation + BotGuard PO token (`MWEB`, `WEB_EMBEDDED`, `WEB`, `YTMUSIC`)
+ *       3. Parallel Invidious (`&local=true` server-side audio proxy) & Piped public edge fallback
+ *       4. External Video-to-MP3 / Cobalt v10 audio converter fallback
+ *       5. `yt-dlp` CLI fallback (with PO token & cookies if available)
  * Validates that real audio bytes arrive BEFORE returning so upstream errors trigger fallback cleanly.
  */
 async function openTrackStream(track, options = {}) {
@@ -1326,19 +1677,29 @@ async function openTrackStream(track, options = {}) {
         };
     }
 
+    // Open-API / zero-bot-check audio platforms (Audius & Bandcamp)
+    if (track?.source === "audius" || /^https?:\/\/(?:www\.)?audius\.co\//i.test(targetUrl)) {
+        return openAudiusStream(track);
+    }
+    if (track?.source === "bandcamp" || /^https?:\/\/[a-z0-9-]+\.bandcamp\.com\//i.test(targetUrl)) {
+        return openBandcampStream(track);
+    }
+
     const ytParsed = parseYoutubeUrl(targetUrl);
+    const nonYtSource =
+        track?.source === "soundcloud" || track?.source === "audius" || track?.source === "bandcamp";
     const videoId =
         ytParsed?.videoId ||
-        (!parseSoundCloudUrl(targetUrl) && track?.source !== "soundcloud" && /^[A-Za-z0-9_-]{11}$/.test(String(track?.identifier || ""))
+        (!parseSoundCloudUrl(targetUrl) && !nonYtSource && /^[A-Za-z0-9_-]{11}$/.test(String(track?.identifier || ""))
             ? track.identifier
             : null);
 
-    // SoundCloud (Native Pure Node.js v2 API + yt-dlp fallback)
+    // SoundCloud (Native Pure Node.js v2 API / Hydration + yt-dlp fallback)
     if (!videoId && (track?.source === "soundcloud" || parseSoundCloudUrl(targetUrl))) {
         return openSoundCloudStream(track, { startTimeMs, preferOpusDirect });
     }
 
-    // Bandcamp / other non-YouTube sources -> yt-dlp stdout pipe
+    // Other non-YouTube URLs -> yt-dlp stdout pipe
     if (!videoId) {
         const ytdlpCmd = resolveYtDlpBinary();
         if (!ytdlpCmd) {
@@ -1366,77 +1727,125 @@ async function openTrackStream(track, options = {}) {
     }
 
     const errors = [];
+    const criteriaList = preferOpusDirect
+        ? [
+              { hasAudio: true, hasVideo: false, container: "webm", audioCodec: "opus", isLive: false },
+              { hasAudio: true, hasVideo: false, isLive: false },
+              { hasAudio: true },
+          ]
+        : [{ hasAudio: true, hasVideo: false, isLive: false }, { hasAudio: true, isLive: false }, { hasAudio: true }];
 
-    // Tier 1: @distube/ytdl-core (VisionOS client requires no player.js solver!)
-    try {
-        const ytdl = getStreamYtdlClient();
-        const info = getCachedVideoInfo(videoId) || (await ytdl.getInfo(videoId));
+    const tryYtdlInstance = async (ytdl, label, bypassCache = false) => {
+        const info = (!bypassCache && getCachedVideoInfo(videoId)) || (await ytdl.getInfo(videoId));
         setCachedVideoInfo(videoId, info);
-
-        const criteriaList = preferOpusDirect
-            ? [
-                  { hasAudio: true, hasVideo: false, container: "webm", audioCodec: "opus", isLive: false },
-                  { hasAudio: true, hasVideo: false, isLive: false },
-                  { hasAudio: true },
-              ]
-            : [{ hasAudio: true, hasVideo: false, isLive: false }, { hasAudio: true, isLive: false }, { hasAudio: true }];
-
         const format = chooseFormat(info.formats, {
             quality: Quality.HighestAudio,
             filter: criteriaList,
         });
-
-        // `@distube/ytdl-core` rejects `startTimeMs` when `format.url` is set; only pass it for SABR formats!
         const useSourceSeek = startTimeMs > 0 && !format.url && !format.isLive && !info.videoDetails?.isLive;
         const rawStream = ytdl.download(info, {
             format,
             ...(useSourceSeek ? { startTimeMs } : {}),
         });
-
-        const inputStream = await waitForReadableFirstBytes(rawStream, 10000);
+        const inputStream = await waitForReadableFirstBytes(rawStream, 9000);
         return {
             inputStream,
             directUrl: null,
             alreadySeekedInSource: useSourceSeek,
             cleanupExtras: null,
         };
+    };
+
+    // Tier 1A: @distube/ytdl-core VisionOS (fast path, no player.js solver needed)
+    let sawBotCheck = false;
+    try {
+        return await tryYtdlInstance(getStreamYtdlClient(), "ytdl-core", false);
     } catch (err) {
-        errors.push(`ytdl-core: ${err?.message || err}`);
-        Logger.debug(`[DirectYouTube] Tier 1 stream failed (${videoId}): ${err?.message || err}`);
+        const msg = err?.message || String(err);
+        sawBotCheck = /not a bot|login_required|sign in/i.test(msg);
+        errors.push(`ytdl-core: ${msg}`);
+        Logger.debug(`[DirectYouTube] Tier 1A stream failed (${videoId}): ${msg}`);
     }
 
-    // Tier 2: youtubei.js multi-client rotation (ANDROID_VR, IOS, VISIONOS, TV_EMBEDDED, WEB_EMBEDDED, ...)
-    const ytJsResult = await openYoutubeiMultiClientStream(videoId, { preferOpusDirect, hasFfmpeg, errors });
-    if (ytJsResult) {
-        return ytJsResult;
+    // Tier 1B: @distube/ytdl-core BotGuard PO-Token path (Mweb / WebMusic / Tv / WebEmbedded)
+    if (sawBotCheck || process.env.YOUTUBE_COOKIE) {
+        try {
+            return await tryYtdlInstance(getBotGuardYtdlClient(), "ytdl-botguard", true);
+        } catch (err) {
+            const msg = err?.message || String(err);
+            errors.push(`ytdl-pot: ${msg}`);
+            Logger.debug(`[DirectYouTube] Tier 1B BotGuard path failed (${videoId}): ${msg}`);
+        }
     }
 
-    // Tier 3: Piped / Invidious public edge audio fallback
+    // Tier 2: youtubei.js multi-client rotation + BotGuard PO Token clients
+    let mintedPoToken = null;
+    try {
+        const ytJsOutcome = await openYoutubeiMultiClientStream(videoId, {
+            preferOpusDirect,
+            hasFfmpeg,
+            errors,
+        });
+        mintedPoToken = ytJsOutcome?.poToken || null;
+        if (ytJsOutcome?.stream) {
+            return ytJsOutcome.stream;
+        }
+    } catch (err) {
+        errors.push(`youtubei: ${err?.message || err}`);
+    }
+
+    // Tier 3: Parallel Invidious (&local=true server-side audio proxy) & Piped edge fallback
     const edgeResult = await openPipedOrInvidiousStream(videoId, { preferOpusDirect, errors });
     if (edgeResult) {
         return edgeResult;
     }
 
-    // Tier 4: yt-dlp CLI fallback (if installed)
+    // Tier 4: External Video-to-MP3 / Cobalt v10 audio converter fallback
+    const canonicalWatchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const converterResult = await openExternalAudioConverterStream(canonicalWatchUrl, {
+        preferOpusDirect,
+        errors,
+    });
+    if (converterResult) {
+        return converterResult;
+    }
+
+    // Tier 5: yt-dlp CLI fallback (if installed) with BotGuard PO token & cookies
     const ytdlpCmd = resolveYtDlpBinary();
     if (ytdlpCmd) {
         try {
-            const proc = ChildProcess.spawn(
-                ytdlpCmd,
-                [
-                    "--extractor-args",
-                    "youtube:player_client=android_vr,ios,tv_embedded",
-                    "-f",
-                    "bestaudio/best",
-                    "-o",
-                    "-",
-                    "--no-playlist",
-                    "--no-warnings",
-                    "--quiet",
-                    `https://www.youtube.com/watch?v=${videoId}`,
-                ],
-                { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
-            );
+            const extractorArg = mintedPoToken
+                ? `youtube:player_client=mweb,web_embedded,android_vr;po_token=mweb.gvs+${mintedPoToken}`
+                : "youtube:player_client=android_vr,ios,tv_embedded,mweb";
+            const ytdlpArgs = [
+                "--extractor-args",
+                extractorArg,
+                "-f",
+                "bestaudio/best",
+                "-o",
+                "-",
+                "--no-playlist",
+                "--no-warnings",
+                "--quiet",
+            ];
+            const rawCookie = String(process.env.YOUTUBE_COOKIE || "").trim();
+            if (rawCookie) {
+                if ((rawCookie.endsWith(".txt") || rawCookie.startsWith("/") || rawCookie.startsWith("./")) && !rawCookie.includes(";")) {
+                    ytdlpArgs.push("--cookies", rawCookie);
+                } else if (!rawCookie.includes("\n")) {
+                    ytdlpArgs.push("--add-header", `Cookie:${rawCookie}`);
+                }
+            }
+            const proxyUrl = String(process.env.YOUTUBE_PROXY || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || "").trim();
+            if (proxyUrl && /^https?:\/\//i.test(proxyUrl)) {
+                ytdlpArgs.push("--proxy", proxyUrl);
+            }
+            ytdlpArgs.push(canonicalWatchUrl);
+
+            const proc = ChildProcess.spawn(ytdlpCmd, ytdlpArgs, {
+                windowsHide: true,
+                stdio: ["ignore", "pipe", "pipe"],
+            });
             const inputStream = await waitForReadableFirstBytes(proc.stdout, 15000);
             return {
                 inputStream,
@@ -1457,8 +1866,8 @@ async function openTrackStream(track, options = {}) {
         }
     }
 
-    const summaryErrors = errors.slice(0, 5).join(" | ");
-    throw new Error(`Unable to open YouTube audio stream (${summaryErrors})`);
+    const dedupErrors = [...new Set(errors)].slice(0, 8).join(" | ");
+    throw new Error(`Unable to open YouTube audio stream (${dedupErrors})`);
 }
 
 module.exports = {
@@ -1471,6 +1880,7 @@ module.exports = {
     getYtdlClient,
     getInnertubeClient,
     ensureYoutubeJsEvaluator,
+    mintYouTubePoToken,
 };
 
 /**

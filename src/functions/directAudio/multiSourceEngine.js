@@ -1,6 +1,7 @@
 const { RainlinkTrack, RainlinkSearchResultType } = require("rainlink");
 const { searchTracks } = require("./youtubeEngine.js");
 const { searchSoundCloudTracks } = require("./soundcloudEngine.js");
+const { searchAudiusTracks } = require("./openMusicProviders.js");
 const Logger = require("../../utils/logger");
 
 const DEFAULT_SOURCE_TIMEOUT_MS = 6000;
@@ -152,12 +153,13 @@ function createCatalogMirrorTrack(meta, requester) {
         const searchFn =
             typeof player?.search === "function"
                 ? (q, eng) => player.search(`directSearch=${eng}:${q}`, { requester: this.requester, engine: eng })
-                : (q, eng) =>
-                      eng === "soundcloud"
-                          ? searchSoundCloudTracks(q, { limit: 6, requester: this.requester })
-                          : searchTracks(q, { engine: eng, limit: 6, requester: this.requester });
+                : (q, eng) => {
+                      if (eng === "soundcloud") return searchSoundCloudTracks(q, { limit: 6, requester: this.requester });
+                      if (eng === "audius") return searchAudiusTracks(q, { limit: 6, requester: this.requester });
+                      return searchTracks(q, { engine: eng, limit: 6, requester: this.requester });
+                  };
 
-        const engines = ["youtube", "soundcloud", "youtubeMusic"];
+        const engines = ["youtube", "soundcloud", "youtubeMusic", "audius"];
         const settled = await Promise.allSettled(engines.map((eng) => searchFn(query, eng)));
 
         let bestMatch = null;
@@ -431,6 +433,11 @@ async function searchMixedTracks(rawQuery, options = {}) {
     const searchDz = options.deezerImpl
         ? () => options.deezerImpl(cleanQuery, { limit: 4, requester })
         : () => searchDeezerTracks(cleanQuery, { limit: 4, requester });
+    const searchAu = options.audiusImpl
+        ? () => options.audiusImpl(cleanQuery, { limit: 4, requester })
+        : searchOverride
+          ? () => searchOverride(cleanQuery, { ...options, engine: "audius", limit: 4, requester })
+          : () => searchAudiusTracks(cleanQuery, { limit: 4, requester });
 
     const jobs = [
         { name: "spotify", run: searchSp },
@@ -438,6 +445,7 @@ async function searchMixedTracks(rawQuery, options = {}) {
         { name: "soundcloud", run: searchSc },
         { name: "youtubeMusic", run: () => searchYouTube("youtubeMusic") },
         { name: "deezer", run: searchDz },
+        { name: "audius", run: searchAu },
     ];
 
     const settled = await Promise.allSettled(

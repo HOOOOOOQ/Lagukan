@@ -25,10 +25,11 @@ module.exports = {
             type: 3,
             required: false,
             choices: [
-                { name: "Mixed (YouTube, Spotify, SoundCloud, Deezer)", value: "mixed" },
+                { name: "Mixed (YouTube, Spotify, SoundCloud, Audius, Deezer)", value: "mixed" },
                 { name: "YouTube", value: "youtube" },
                 { name: "YouTube Music", value: "youtubeMusic" },
                 { name: "SoundCloud", value: "soundcloud" },
+                { name: "Audius", value: "audius" },
                 { name: "Spotify", value: "spotify" },
                 { name: "Deezer", value: "deezer" },
             ],

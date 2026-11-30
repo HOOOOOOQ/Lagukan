@@ -65,7 +65,7 @@ npm start
 ## `📢` Main Features
 
 - ☑️ Discord.js v14 + `discord-hybrid-sharding` architecture (auto shard/cluster mode)
-- ☑️ **Built-in Direct Voice Engine (`AUDIO_ENGINE=direct` / `LAVALINK_ENABLED=false`, default)** — streams directly via `@discordjs/voice` with Discord **DAVE E2EE (`@snazzah/davey`)**, FFmpeg audio filters/seeking, and multi-tier YouTube/SoundCloud/HTTP playback without needing Java or an external Lavalink server
+- ☑️ **Built-in Direct Voice Engine (`AUDIO_ENGINE=direct` / `LAVALINK_ENABLED=false`, default)** — streams directly via `@discordjs/voice` with Discord **DAVE E2EE (`@snazzah/davey`)**, FFmpeg audio filters/seeking, multi-source `mixed` discovery (Spotify, YouTube, SoundCloud, YouTube Music, Deezer, Audius, Bandcamp), BotGuard PO-token minting, Invidious/Piped edge streaming, external MP3/Cobalt converter fallback, and automatic cross-platform mirror fallback without needing Java or an external Lavalink server
 - ☑️ Optional external Lavalink mode (`LAVALINK_ENABLED=true`) via Rainlink (`v3` / `v4`)
 - ☑️ Full slash command music suite: play, queue, skip, loop, filter, seek, volume, etc.
 - ☑️ Interactive now-playing controller with buttons (pause/resume, volume, loop, shuffle, previous, skip, stop)
@@ -149,8 +149,19 @@ Create a `.env` file from `.env.example`.
 | Key                      | Default        | Purpose                           |
 | ------------------------ | -------------- | --------------------------------- |
 | `LAVALINK_SOURCE`        | `sp`           | Source ID used for `/play` search |
-| `DEFAULT_SEARCH_ENGINE`  | `mixed`        | Primary search engine (`mixed`, `youtube`, `youtubeMusic`, `soundcloud`) |
+| `DEFAULT_SEARCH_ENGINE`  | `mixed`        | Primary search engine (`mixed`, `youtube`, `youtubeMusic`, `soundcloud`, `audius`) |
 | `SEARCH_FALLBACK_ENGINE` | `youtube`      | Fallback search engine            |
+
+### Optional Direct Voice Anti-Bot & Converter Settings
+
+| Key                    | Default | Purpose                                                                             |
+| ---------------------- | ------- | ----------------------------------------------------------------------------------- |
+| `YOUTUBE_COOKIE`       | -       | Optional YouTube cookie header string or Netscape `cookies.txt` path                |
+| `YOUTUBE_PROXY`        | -       | Optional HTTP/HTTPS proxy URL if your hosting VPS IP triggers YouTube bot checks   |
+| `COBALT_API_URL`       | -       | Optional self-hosted or authorized Cobalt v10 instance URL for audio conversion     |
+| `COBALT_API_KEY`       | -       | Optional Cobalt API key (`Api-Key` or `Bearer` token)                               |
+| `YT_MP3_API_URL`       | -       | Optional external YouTube-to-MP3 API endpoint (`{url}` placeholder or `?url=...`)   |
+| `SOUNDCLOUD_CLIENT_ID` | -       | Optional explicit SoundCloud v2 `client_id` (auto-discovered and validated if empty) |
 
 > Notes:
 >
