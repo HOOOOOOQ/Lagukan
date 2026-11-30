@@ -625,6 +625,191 @@ function selectPreferredTranscoding(transcodings, preferOpusDirect = false) {
     return list.sort((a, b) => score(b) - score(a));
 }
 
+function parseHlsPlaylistLines(manifestText, baseUrl) {
+    const lines = String(manifestText || "")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+
+    let initUri = null;
+    const segmentUrls = [];
+    let hasVariantStreams = false;
+    let firstVariantUrl = null;
+    let encrypted = false;
+
+    for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        if (line.startsWith("#EXT-X-KEY:")) {
+            if (!/METHOD=NONE/i.test(line)) {
+                encrypted = true;
+            }
+            continue;
+        }
+        if (line.startsWith("#EXT-X-MAP:")) {
+            const m = /URI="([^"]+)"/i.exec(line);
+            if (m?.[1]) {
+                initUri = assertSafeExternalHttpUrl(new URL(m[1], baseUrl).toString());
+            }
+            continue;
+        }
+        if (line.startsWith("#EXT-X-STREAM-INF")) {
+            hasVariantStreams = true;
+            for (let j = i + 1; j < lines.length; j += 1) {
+                if (!lines[j].startsWith("#")) {
+                    firstVariantUrl = assertSafeExternalHttpUrl(new URL(lines[j], baseUrl).toString());
+                    break;
+                }
+            }
+            if (firstVariantUrl) break;
+            continue;
+        }
+        if (line.startsWith("#")) continue;
+        segmentUrls.push(assertSafeExternalHttpUrl(new URL(line, baseUrl).toString()));
+    }
+
+    return { initUri, segmentUrls, hasVariantStreams, firstVariantUrl, encrypted };
+}
+
+/**
+ * Streams an unencrypted HLS (.m3u8) audio playlist sequentially in pure Node.js using `fetchFn()`,
+ * bypassing legacy static FFmpeg TLS/GnuTLS failures against modern CDNs.
+ */
+async function openHlsAudioStream(manifestUrl, manifestText, fetchFn) {
+    let activeUrl = manifestUrl;
+    let activeText = manifestText;
+    let parsed = parseHlsPlaylistLines(activeText, activeUrl);
+
+    if (parsed.hasVariantStreams && parsed.firstVariantUrl) {
+        const variantRes = await fetchFn(parsed.firstVariantUrl, {
+            headers: SC_WEB_HEADERS,
+            signal: AbortSignal.timeout(7000),
+        });
+        if (!variantRes.ok) {
+            throw new Error(`HLS variant playlist HTTP ${variantRes.status}`);
+        }
+        activeUrl = parsed.firstVariantUrl;
+        activeText = await variantRes.text();
+        parsed = parseHlsPlaylistLines(activeText, activeUrl);
+    }
+
+    if (parsed.encrypted) {
+        return {
+            inputStream: null,
+            directUrl: activeUrl,
+            alreadySeekedInSource: false,
+            cleanupExtras: null,
+        };
+    }
+
+    const urlsToFetch = [];
+    if (parsed.initUri) urlsToFetch.push(parsed.initUri);
+    urlsToFetch.push(...parsed.segmentUrls);
+
+    if (urlsToFetch.length === 0) {
+        throw new Error("SoundCloud HLS playlist contained no playable media segments.");
+    }
+
+    const abortController = new AbortController();
+    let resumePull = null;
+    let started = false;
+    let closed = false;
+
+    const rawStream = new Readable({
+        highWaterMark: 1 << 18,
+        read() {
+            if (resumePull) {
+                const fn = resumePull;
+                resumePull = null;
+                fn();
+            }
+            if (!started) {
+                started = true;
+                void pumpSegments();
+            }
+        },
+        destroy(err, cb) {
+            closed = true;
+            try {
+                abortController.abort();
+            } catch {
+                // Ignore
+            }
+            if (resumePull) {
+                const fn = resumePull;
+                resumePull = null;
+                fn();
+            }
+            cb(err);
+        },
+    });
+
+    async function pumpSegments() {
+        try {
+            for (const segUrl of urlsToFetch) {
+                if (closed || abortController.signal.aborted) return;
+                const segSignal = AbortSignal.any
+                    ? AbortSignal.any([abortController.signal, AbortSignal.timeout(12000)])
+                    : abortController.signal;
+                const segRes = await fetchFn(segUrl, {
+                    headers: SC_WEB_HEADERS,
+                    signal: segSignal,
+                });
+                if (!segRes.ok) {
+                    throw new Error(`HLS segment HTTP ${segRes.status}`);
+                }
+
+                if (segRes.body && typeof segRes.body.getReader === "function") {
+                    const reader = segRes.body.getReader();
+                    while (!closed && !abortController.signal.aborted) {
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        if (value && value.length > 0 && !closed) {
+                            const ok = rawStream.push(Buffer.from(value));
+                            if (!ok && !closed) {
+                                await new Promise((resolve) => {
+                                    resumePull = resolve;
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    const buf = Buffer.from(await segRes.arrayBuffer());
+                    if (buf.length > 0 && !closed) {
+                        const ok = rawStream.push(buf);
+                        if (!ok && !closed) {
+                            await new Promise((resolve) => {
+                                resumePull = resolve;
+                            });
+                        }
+                    }
+                }
+            }
+            if (!closed) {
+                rawStream.push(null);
+            }
+        } catch (err) {
+            if (!closed && err?.name !== "AbortError") {
+                rawStream.destroy(err instanceof Error ? err : new Error(String(err || "HLS segment fetch failed")));
+            }
+        }
+    }
+
+    const inputStream = await waitForReadableFirstBytes(rawStream, 12000);
+    return {
+        inputStream,
+        directUrl: null,
+        alreadySeekedInSource: false,
+        cleanupExtras: () => {
+            closed = true;
+            try {
+                abortController.abort();
+            } catch {
+                // Ignore
+            }
+        },
+    };
+}
+
 async function extractSoundCloudHydration(targetUrl, fetchFn) {
     if (!targetUrl || !parseSoundCloudUrl(targetUrl)) return null;
     const safeUrl = assertSafeExternalHttpUrl(targetUrl);
@@ -798,7 +983,7 @@ async function openSoundCloudStream(track, options = {}) {
                     };
                 }
 
-                // HLS (.m3u8) -> validate playlist responds with #EXTM3U before handing directUrl to FFmpeg
+                // HLS (.m3u8) -> fetch manifest & stream segments directly in Node.js (modern TLS + backpressure)
                 if (!preferOpusDirect) {
                     const m3u8Res = await fetchFn(streamUrl, {
                         headers: SC_WEB_HEADERS,
@@ -811,12 +996,7 @@ async function openSoundCloudStream(track, options = {}) {
                     if (!manifest.includes("#EXTM3U")) {
                         throw new Error("SoundCloud HLS response did not contain valid #EXTM3U manifest.");
                     }
-                    return {
-                        inputStream: null,
-                        directUrl: streamUrl,
-                        alreadySeekedInSource: false,
-                        cleanupExtras: null,
-                    };
+                    return await openHlsAudioStream(streamUrl, manifest, fetchFn);
                 }
             } catch (transcodeErr) {
                 errors.push(transcodeErr?.message || String(transcodeErr));

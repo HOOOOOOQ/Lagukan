@@ -39,6 +39,9 @@ function checkExecutable(candidate, testArg = "-version") {
     }
 }
 
+const DESKTOP_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
 function resolveFfmpegBinary(force = false) {
     if (!force && cachedFfmpegCommand !== undefined) {
         return cachedFfmpegCommand;
@@ -48,6 +51,8 @@ function resolveFfmpegBinary(force = false) {
     if (process.env.FFMPEG_PATH) {
         candidates.push(process.env.FFMPEG_PATH.trim());
     }
+    // Prefer modern system FFmpeg (current OpenSSL/GnuTLS & CA store) before older bundled static builds
+    candidates.push("ffmpeg");
     try {
         const ffmpegStatic = require("ffmpeg-static");
         const resolved = ffmpegStatic?.path || ffmpegStatic;
@@ -65,7 +70,7 @@ function resolveFfmpegBinary(force = false) {
     } catch {
         // @ffmpeg-installer/ffmpeg is optional
     }
-    candidates.push("ffmpeg", "avconv", "./ffmpeg");
+    candidates.push("avconv", "./ffmpeg");
 
     for (const cmd of candidates) {
         if (checkExecutable(cmd, "-version")) {
@@ -134,15 +139,16 @@ function clampVolumeRatio(volume) {
  * ensuring upstream extraction failures (403, network error, 0-byte response) are caught BEFORE
  * starting FFmpeg or emitting `trackStart`.
  */
-function waitForReadableFirstBytes(sourceStream, timeoutMs = 12000) {
+function waitForReadableFirstBytes(sourceStream, timeoutMs = 12000, options = {}) {
     return new Promise((resolve, reject) => {
         if (!sourceStream || typeof sourceStream.on !== "function") {
             reject(new Error("Invalid audio source stream."));
             return;
         }
 
+        const highWaterMark = Math.max(1 << 16, Number(options?.highWaterMark || (1 << 16)));
         let settled = false;
-        const pass = new PassThrough({ highWaterMark: 1 << 16 });
+        const pass = new PassThrough({ highWaterMark });
 
         const cleanupSourceListeners = () => {
             sourceStream.off("data", onData);
@@ -241,6 +247,7 @@ async function createPlayableAudioResource({
     volume = 100,
     metadata = null,
     cleanupExtras = null,
+    firstBytesTimeoutMs = 15000,
 } = {}) {
     const ffmpegCmd = resolveFfmpegBinary();
     const seekSec = Math.max(0, Math.floor(Number(seekMs || 0)) / 1000);
@@ -250,7 +257,11 @@ async function createPlayableAudioResource({
         const args = ["-hide_banner", "-loglevel", "error"];
 
         if (directUrl && !inputStream) {
-            args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5");
+            const isHls = /\.m3u8(?:$|\?)/i.test(String(directUrl));
+            args.push("-user_agent", DESKTOP_USER_AGENT);
+            if (!isHls) {
+                args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5");
+            }
             if (seekSec > 0 && !alreadySeekedInSource) {
                 args.push("-ss", seekSec.toFixed(3));
             }
@@ -277,6 +288,9 @@ async function createPlayableAudioResource({
 
         let cleanedUp = false;
         let stderrTail = "";
+        let ffmpegExitError = null;
+        let pcmStream = null;
+        let procClosed = false;
 
         if (proc.stderr) {
             proc.stderr.on("data", (chunk) => {
@@ -303,19 +317,27 @@ async function createPlayableAudioResource({
             inputStream.pipe(proc.stdin);
         }
 
-        proc.on("error", (err) => {
-            if (!cleanedUp && proc.stdout && !proc.stdout.destroyed) {
+        const reportProcessFailure = (detail) => {
+            if (cleanedUp) return;
+            const err = new Error(detail);
+            ffmpegExitError = err;
+            if (pcmStream && !pcmStream.destroyed) {
+                pcmStream.destroy(err);
+            } else if (proc.stdout && !proc.stdout.destroyed) {
                 proc.stdout.destroy(err);
             }
+        };
+
+        proc.on("error", (err) => {
+            reportProcessFailure(err?.message || "FFmpeg spawn error");
         });
 
         proc.once("close", (code, signal) => {
+            procClosed = true;
             if (!cleanedUp && code && code !== 0 && signal !== "SIGKILL" && signal !== "SIGTERM") {
                 const detail = stderrTail.trim() || `FFmpeg exited with code ${code}`;
                 Logger.debug(`[DirectAudio] FFmpeg closed abnormally: ${detail}`);
-                if (proc.stdout && !proc.stdout.destroyed) {
-                    proc.stdout.destroy(new Error(detail));
-                }
+                reportProcessFailure(detail);
             }
         });
 
@@ -360,6 +382,14 @@ async function createPlayableAudioResource({
                 }
             }
 
+            if (pcmStream && !pcmStream.destroyed) {
+                try {
+                    pcmStream.destroy();
+                } catch {
+                    // Ignore
+                }
+            }
+
             if (proc.stdout && !proc.stdout.destroyed) {
                 try {
                     proc.stdout.destroy();
@@ -369,7 +399,20 @@ async function createPlayableAudioResource({
             }
         };
 
-        const resource = createAudioResource(proc.stdout, {
+        try {
+            pcmStream = await waitForReadableFirstBytes(proc.stdout, firstBytesTimeoutMs, {
+                highWaterMark: 1 << 18,
+            });
+        } catch (err) {
+            if (!procClosed) {
+                await new Promise((r) => setTimeout(r, 30));
+            }
+            const detail = stderrTail.trim() || ffmpegExitError?.message || err?.message || "FFmpeg produced no audio bytes.";
+            cleanup();
+            throw new Error(detail);
+        }
+
+        const resource = createAudioResource(pcmStream, {
             inputType: StreamType.Raw,
             inlineVolume: true,
             metadata,

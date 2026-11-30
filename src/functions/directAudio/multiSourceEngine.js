@@ -105,6 +105,10 @@ function scoreReplacementCandidate(target, candidateTrack) {
         score -= 40;
     }
 
+    if (candidateTrack.pluginInfo?.scPolicy === "SNIP") {
+        score -= 45;
+    }
+
     return score;
 }
 
