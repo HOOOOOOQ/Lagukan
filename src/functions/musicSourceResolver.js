@@ -1,6 +1,7 @@
 const { RainlinkTrack, RainlinkSearchResultType } = require("rainlink");
 const { getAnyConnectedNode, nodeSupportsSource } = require("./nodeHealthManager.js");
 const { PLAYER_STATE_DESTROYED, isGuildManuallyDisconnected, isGuildLeavingInProgress } = require("./voiceSessionManager.js");
+const { scoreReplacementCandidate, interleaveMixedTracks } = require("./directAudio/multiSourceEngine.js");
 const Logger = require("../utils/logger");
 
 const MAX_QUERY_LENGTH = 500;
@@ -281,101 +282,9 @@ function detectMusicQuery(rawInput) {
     return { valid: true, type: "candidate_url", isUrl: true, query };
 }
 
-function normalizeForComparison(str) {
-    return String(str || "")
-        .toLowerCase()
-        .replace(/ - topic$/i, "")
-        .replace(/\((?:official|lyric|lyrics|audio|video|music video|visualizer|hd|hq)[^)]*\)/gi, " ")
-        .replace(/\[(?:official|lyric|lyrics|audio|video|music video|visualizer|hd|hq)[^\]]*\]/gi, " ")
-        .replace(/[^\p{L}\p{N}\s]/gu, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-}
-
-/**
- * Scores a candidate Lavalink track against target metadata (title, artist, duration, ISRC)
- * so Spotify/Deezer metadata-only tracks resolve to accurate official audio streams.
- */
-function scoreReplacementCandidate(target, candidateTrack) {
-    if (!candidateTrack || !candidateTrack.encoded) return -999;
-
-    const targetTitle = normalizeForComparison(target.title);
-    const targetAuthor = normalizeForComparison(target.author);
-    const candTitle = normalizeForComparison(candidateTrack.title);
-    const candAuthor = normalizeForComparison(candidateTrack.author);
-    const rawCandTitleLower = String(candidateTrack.title || "").toLowerCase();
-    const rawTargetTitleLower = String(target.title || "").toLowerCase();
-
-    let score = 0;
-
-    if (target.isrc && candidateTrack.isrc && String(target.isrc).toUpperCase() === String(candidateTrack.isrc).toUpperCase()) {
-        score += 65;
-    }
-
-    // Title matching
-    if (targetTitle && candTitle) {
-        if (candTitle === targetTitle) {
-            score += 40;
-        } else if (candTitle.includes(targetTitle) || targetTitle.includes(candTitle)) {
-            score += 28;
-        } else {
-            const targetWords = targetTitle.split(" ").filter((w) => w.length > 1);
-            if (targetWords.length) {
-                const matched = targetWords.filter((w) => candTitle.includes(w)).length;
-                score += Math.round((matched / targetWords.length) * 26);
-            }
-        }
-    }
-
-    // Penalize unwanted remixes/versions when the target song is the original version
-    const unwantedMarkers = ["karaoke", "nightcore", "8d", "slowed", "reverb", "instrumental", "cover", "1 hour", "full album"];
-    for (const marker of unwantedMarkers) {
-        if (rawCandTitleLower.includes(marker) && !rawTargetTitleLower.includes(marker)) {
-            score -= 22;
-        }
-    }
-
-    // Artist matching
-    if (targetAuthor) {
-        const primaryAuthors = String(target.author || "")
-            .split(/,|&|\/|feat\.?|ft\.?/i)
-            .map((a) => normalizeForComparison(a))
-            .filter(Boolean);
-
-        const authorMatched = primaryAuthors.some((a) => a && (candAuthor.includes(a) || a.includes(candAuthor) || candTitle.includes(a)));
-
-        if (authorMatched) {
-            score += 30;
-        } else {
-            score -= 10;
-        }
-
-        if (/ - topic$/i.test(String(candidateTrack.author || ""))) {
-            score += 10;
-        }
-    }
-
-    // Duration proximity matching
-    if (target.duration > 0 && candidateTrack.duration > 0 && !candidateTrack.isStream) {
-        const diffMs = Math.abs(target.duration - candidateTrack.duration);
-        if (diffMs <= 2500) score += 25;
-        else if (diffMs <= 6000) score += 18;
-        else if (diffMs <= 15000) score += 8;
-        else if (diffMs <= 35000) score -= 5;
-        else if (diffMs <= 120000) score -= 25;
-        else score -= 65;
-    }
-
-    if (candidateTrack.isStream) {
-        score -= 40;
-    }
-
-    return score;
-}
-
 /**
  * Attaches a smart, bounded multi-engine audio replacement resolver onto a metadata-only RainlinkTrack
- * (e.g. Spotify / Deezer metadata) so Lavalink resolves legal replacement audio matching title, artist & duration.
+ * (e.g. Spotify / Deezer metadata) so Lavalink or Direct Voice resolves legal replacement audio matching title, artist & duration.
  */
 function createMetadataBackedTrack(metadata, requester, driverId = "lavalink/v4/koinu") {
     const track = new RainlinkTrack(
@@ -445,8 +354,8 @@ function createMetadataBackedTrack(metadata, requester, driverId = "lavalink/v4/
         }
 
         const enginePrefixes = [
-            { prefix: "ytmsearch", label: "youtubeMusic", source: "youtubeMusic" },
             { prefix: "ytsearch", label: "youtube", source: "youtube" },
+            { prefix: "ytmsearch", label: "youtubeMusic", source: "youtubeMusic" },
             { prefix: "scsearch", label: "soundcloud", source: "soundcloud" },
         ];
 
@@ -541,15 +450,20 @@ function formatTrackSourceLabel(track) {
 
     if (orig === "spotify") {
         const via = prettyMap[resolvedVia] || (rawSource !== "spotify" ? prettyMap[rawSource] : null);
-        return via ? `Spotify (via ${via})` : "Spotify (Metadata Mirror)";
+        return via ? `Spotify (via ${via})` : "Spotify";
     }
 
     if (orig === "deezer") {
         const via = prettyMap[resolvedVia] || (rawSource !== "deezer" ? prettyMap[rawSource] : null);
-        return via ? `Deezer (via ${via})` : "Deezer (Metadata Mirror)";
+        return via ? `Deezer (via ${via})` : "Deezer";
     }
 
-    return prettyMap[rawSource] || rawSource.charAt(0).toUpperCase() + rawSource.slice(1);
+    const baseLabel = prettyMap[rawSource] || rawSource.charAt(0).toUpperCase() + rawSource.slice(1);
+    const viaLabel = prettyMap[resolvedVia];
+    if (viaLabel && resolvedVia && resolvedVia !== rawSource) {
+        return `${baseLabel} (via ${viaLabel})`;
+    }
+    return baseLabel;
 }
 
 async function getSpotifyClientToken() {
@@ -1162,7 +1076,7 @@ async function smartSearch(client, rawInput, options = {}) {
             return { ...directUrlRes, detectedType: detected.type, sourcePlatform: detected.type };
         }
 
-        // Bounded fallback for YouTube / YT Music single-video links via YouTube oEmbed -> SoundCloud/YTM search
+        // Bounded fallback for YouTube / YT Music single-video links via YouTube oEmbed -> YouTube/SoundCloud/YTM search
         if (detected.type === "youtube" || detected.type === "youtube_music") {
             try {
                 const oembed = await fetchWithTimeout(
@@ -1174,7 +1088,7 @@ async function smartSearch(client, rawInput, options = {}) {
                     const meta = await oembed.json();
                     if (meta?.title) {
                         const fallbackQuery = [meta.author_name?.replace(/ - Topic$/i, ""), meta.title].filter(Boolean).join(" - ");
-                        for (const engine of ["youtubeMusic", "soundcloud"]) {
+                        for (const engine of ["youtube", "soundcloud", "youtubeMusic"]) {
                             const fbRes = await client.rainlink.search(fallbackQuery, { requester, engine }).catch(() => null);
                             if (fbRes?.tracks?.length) {
                                 return {
@@ -1201,24 +1115,67 @@ async function smartSearch(client, rawInput, options = {}) {
         };
     }
 
-    // 5. Plain-text search with bounded fallback chain (max 3 attempts, zero infinite loops)
-    const configuredPrimary = client.config?.rainlinkOptions?.defaultSearchEngine || "youtubeMusic";
+    // 5. Plain-text search with multi-source mixing & bounded fallback chain
+    const configuredPrimary = client.config?.rainlinkOptions?.defaultSearchEngine || (activeNode.isDirect ? "mixed" : "youtubeMusic");
     const configuredFallback = client.config?.rainlinkOptions?.searchFallback?.engine || "youtube";
+
+    const wantsMixed = preferredEngine === "mixed" || ((!preferredEngine || preferredEngine === "auto") && configuredPrimary === "mixed");
+
+    if (wantsMixed) {
+        if (activeNode.isDirect) {
+            const mixedRes = await client.rainlink.search(detected.query, { requester, engine: "mixed" }).catch((err) => {
+                Logger.debug(`[MusicSource] Mixed search failed for '${detected.query}': ${err?.message || err}`);
+                return null;
+            });
+            if (mixedRes?.tracks?.length) {
+                return {
+                    ...mixedRes,
+                    detectedType: "text",
+                    sourcePlatform: "mixed",
+                };
+            }
+        } else {
+            const engines = ["youtubeMusic", "youtube", "soundcloud"].filter((eng) =>
+                eng === "soundcloud" ? nodeSupportsSource(activeNode, "soundcloud") !== false : true,
+            );
+            const settled = await Promise.allSettled(
+                engines.map((eng) => client.rainlink.search(detected.query, { requester, engine: eng })),
+            );
+            const buckets = settled
+                .filter((r) => r.status === "fulfilled" && Array.isArray(r.value?.tracks) && r.value.tracks.length > 0)
+                .map((r) => r.value.tracks.slice(0, 5));
+            const mixedTracks = interleaveMixedTracks(buckets, 10);
+            if (mixedTracks.length > 0) {
+                return {
+                    playlistName: undefined,
+                    tracks: mixedTracks,
+                    type: RainlinkSearchResultType.SEARCH,
+                    detectedType: "text",
+                    sourcePlatform: "mixed",
+                };
+            }
+        }
+    }
 
     const engineOrder = [];
     const pushUnique = (eng) => {
-        if (eng && !engineOrder.includes(eng)) engineOrder.push(eng);
+        if (eng && eng !== "mixed" && eng !== "auto" && !engineOrder.includes(eng)) engineOrder.push(eng);
     };
 
-    if (preferredEngine && preferredEngine !== "auto") {
+    if (preferredEngine && preferredEngine !== "auto" && preferredEngine !== "mixed") {
         pushUnique(preferredEngine);
     }
     pushUnique(configuredPrimary);
     pushUnique(configuredFallback);
+    pushUnique("youtube");
+    pushUnique("youtubeMusic");
     pushUnique("soundcloud");
 
-    for (const engine of engineOrder.slice(0, 3)) {
+    for (const engine of engineOrder.slice(0, 4)) {
         if (engine === "soundcloud" && nodeSupportsSource(activeNode, "soundcloud") === false) {
+            continue;
+        }
+        if ((engine === "spotify" || engine === "deezer") && !activeNode.isDirect && nodeSupportsSource(activeNode, engine) !== true) {
             continue;
         }
 

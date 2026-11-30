@@ -149,7 +149,7 @@ Create a `.env` file from `.env.example`.
 | Key                      | Default        | Purpose                           |
 | ------------------------ | -------------- | --------------------------------- |
 | `LAVALINK_SOURCE`        | `sp`           | Source ID used for `/play` search |
-| `DEFAULT_SEARCH_ENGINE`  | `youtubeMusic` | Primary search engine             |
+| `DEFAULT_SEARCH_ENGINE`  | `mixed`        | Primary search engine (`mixed`, `youtube`, `youtubeMusic`, `soundcloud`) |
 | `SEARCH_FALLBACK_ENGINE` | `youtube`      | Fallback search engine            |
 
 > Notes:

@@ -1,39 +1,206 @@
 const ChildProcess = require("child_process");
+const vm = require("vm");
 const { Readable } = require("stream");
 const { RainlinkTrack, RainlinkSearchResultType } = require("rainlink");
-const { Ytdl, Quality, SearchType, chooseFormat, parseVideoId, parsePlaylistId } = require("@distube/ytdl-core");
-const { Innertube } = require("youtubei.js");
+const { Ytdl, Client, Quality, SearchType, chooseFormat, parseVideoId, parsePlaylistId } = require("@distube/ytdl-core");
+const { Innertube, Platform, Constants, Log } = require("youtubei.js");
 const yts = require("yt-search");
 const { resolveYtDlpBinary, waitForReadableFirstBytes } = require("./audioPipeline.js");
+const {
+    parseSoundCloudUrl,
+    searchSoundCloudTracks,
+    resolveSoundCloudUrl,
+    openSoundCloudStream,
+} = require("./soundcloudEngine.js");
 const Logger = require("../../utils/logger");
 
 const VIDEO_INFO_CACHE_TTL_MS = 120 * 1000;
 const MAX_VIDEO_CACHE_ENTRIES = 60;
+const RANGED_CHUNK_SIZE = 8 * 1024 * 1024;
+const DESKTOP_CHROME_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+const DEFAULT_INNERTUBE_CLIENT_ORDER = [
+    "ANDROID_VR",
+    "IOS",
+    "VISIONOS",
+    "TV_EMBEDDED",
+    "WEB_EMBEDDED",
+    "ANDROID",
+    "YTMUSIC_ANDROID",
+    "TV",
+    "WEB",
+];
+
+const DEFAULT_PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.private.coffee",
+];
+
+const DEFAULT_INVIDIOUS_INSTANCES = [
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+];
 
 const videoInfoCache = new Map();
-let sharedYtdl = null;
+let sharedDiscoveryYtdl = null;
+let sharedStreamYtdl = null;
 let sharedInnertubePromise = null;
+let evaluatorRegistered = false;
+
+function isPrivateHost(hostname) {
+    if (!hostname) return true;
+    const host = String(hostname).toLowerCase().replace(/^\[|\]$/g, "");
+    if (
+        host === "localhost" ||
+        host.endsWith(".localhost") ||
+        host.endsWith(".local") ||
+        host.endsWith(".internal") ||
+        host === "0.0.0.0" ||
+        host === "::1" ||
+        host === "::" ||
+        host.startsWith("fe80:") ||
+        host.startsWith("fc") ||
+        host.startsWith("fd")
+    ) {
+        return true;
+    }
+    const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (ipv4) {
+        const octets = ipv4.slice(1).map(Number);
+        if (octets.some((n) => n < 0 || n > 255)) return true;
+        const [a, b] = octets;
+        if (
+            a === 0 ||
+            a === 10 ||
+            a === 127 ||
+            (a === 100 && b >= 64 && b <= 127) ||
+            (a === 169 && b === 254) ||
+            (a === 172 && b >= 16 && b <= 31) ||
+            (a === 192 && b === 168) ||
+            a >= 224
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function assertSafeHttpUrl(rawUrl) {
+    const parsed = new URL(String(rawUrl));
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+        throw new Error("Unsupported URL protocol.");
+    }
+    if (isPrivateHost(parsed.hostname)) {
+        throw new Error("Blocked private or internal host.");
+    }
+    return parsed.toString();
+}
+
+function ensureYoutubeJsEvaluator() {
+    if (evaluatorRegistered) return;
+    evaluatorRegistered = true;
+
+    try {
+        Log.setLevel(process.env.DEBUG === "true" ? Log.Level.WARNING : Log.Level.NONE);
+    } catch {
+        // Ignore if Log level cannot be updated
+    }
+
+    Platform.shim.eval = async (data, env = {}) => {
+        const outputCode = typeof data === "string" ? data : data?.output;
+        if (!outputCode) {
+            throw new Error("No player evaluator code provided.");
+        }
+
+        const sandbox = Object.create(null);
+        Object.assign(sandbox, {
+            URL,
+            URLSearchParams,
+            TextDecoder,
+            TextEncoder,
+            atob: globalThis.atob,
+            btoa: globalThis.btoa,
+            decodeURIComponent,
+            encodeURIComponent,
+            decodeURI,
+            encodeURI,
+            escape,
+            unescape,
+            console,
+            location: {
+                hash: "",
+                host: "www.youtube.com",
+                hostname: "www.youtube.com",
+                href: "https://www.youtube.com/watch?v=",
+                origin: "https://www.youtube.com",
+                pathname: "/watch",
+                port: "",
+                protocol: "https:",
+                search: "",
+            },
+            navigator: { userAgent: DESKTOP_CHROME_UA },
+            document: {},
+            XMLHttpRequest: { prototype: {} },
+            ...env,
+        });
+        sandbox.window = sandbox;
+        sandbox.self = sandbox;
+        sandbox.globalThis = sandbox;
+
+        const ctx = vm.createContext(sandbox);
+        const result = vm.runInContext(`(() => {\n${outputCode}\n})()`, ctx, { timeout: 2500 });
+        return result && typeof result === "object" && !Array.isArray(result) ? { ...result } : result;
+    };
+}
 
 function getYtdlClient() {
-    if (!sharedYtdl) {
-        sharedYtdl = new Ytdl({
+    if (!sharedDiscoveryYtdl) {
+        const cookie = String(process.env.YOUTUBE_COOKIE || "").trim() || undefined;
+        sharedDiscoveryYtdl = new Ytdl({
             country: String(process.env.YOUTUBE_COUNTRY || "US").trim() || "US",
             lang: String(process.env.YOUTUBE_LANG || "en").trim() || "en",
-            cookie: String(process.env.YOUTUBE_COOKIE || "").trim() || undefined,
-            timeoutMs: 15000,
+            cookie,
+            clients: cookie ? [Client.VisionOS, Client.WebEmbedded, Client.Tv] : [Client.VisionOS],
+            timeoutMs: 12000,
         });
     }
-    return sharedYtdl;
+    return sharedDiscoveryYtdl;
+}
+
+function getStreamYtdlClient() {
+    if (!sharedStreamYtdl) {
+        const cookie = String(process.env.YOUTUBE_COOKIE || "").trim() || undefined;
+        const enableSolver = String(process.env.YOUTUBE_ENABLE_YTDL_SOLVER || "").trim().toLowerCase() === "true";
+        const clients = cookie || enableSolver ? [Client.VisionOS, Client.WebEmbedded, Client.Tv] : [Client.VisionOS];
+        sharedStreamYtdl = new Ytdl({
+            country: String(process.env.YOUTUBE_COUNTRY || "US").trim() || "US",
+            lang: String(process.env.YOUTUBE_LANG || "en").trim() || "en",
+            cookie,
+            clients,
+            timeoutMs: 12000,
+        });
+    }
+    return sharedStreamYtdl;
 }
 
 async function getInnertubeClient() {
+    ensureYoutubeJsEvaluator();
     if (!sharedInnertubePromise) {
         sharedInnertubePromise = Innertube.create({
             generate_session_locally: true,
-        }).catch((err) => {
-            sharedInnertubePromise = null;
-            throw err;
-        });
+        })
+            .catch(() =>
+                Innertube.create({
+                    generate_session_locally: true,
+                    retrieve_player: false,
+                }),
+            )
+            .catch((err) => {
+                sharedInnertubePromise = null;
+                throw err;
+            });
     }
     return sharedInnertubePromise;
 }
@@ -198,7 +365,8 @@ function mapYtdlSummaryToTrack(item, sourceName, requester) {
     if (!item?.id || !item?.title) return null;
     const isLive = Boolean(item.isLive);
     const lengthSec = Number(item.lengthSeconds || 0);
-    const uri = item.url || (sourceName === "youtubeMusic" ? `https://music.youtube.com/watch?v=${item.id}` : `https://www.youtube.com/watch?v=${item.id}`);
+    const uri =
+        item.url || (sourceName === "youtubeMusic" ? `https://music.youtube.com/watch?v=${item.id}` : `https://www.youtube.com/watch?v=${item.id}`);
 
     return createDirectTrack(
         {
@@ -342,41 +510,27 @@ async function searchTracks(rawQuery, options = {}) {
     }
 
     if (engine === "soundcloud") {
-        const raw = await runYtDlpJson(["--flat-playlist", "--dump-json", "--no-warnings", `scsearch${limit}:${cleanQuery}`]);
-        if (raw) {
-            const tracks = raw
-                .split(/\r?\n/)
-                .filter(Boolean)
-                .map((line) => {
-                    try {
-                        const obj = JSON.parse(line);
-                        if (!obj?.url && !obj?.webpage_url) return null;
-                        return createDirectTrack(
-                            {
-                                identifier: String(obj.id || obj.webpage_url || obj.url),
-                                title: obj.title || "SoundCloud Track",
-                                author: obj.uploader || obj.channel || "Unknown",
-                                duration: Math.max(0, Math.round(Number(obj.duration || 0) * 1000)),
-                                isStream: false,
-                                uri: obj.webpage_url || obj.url,
-                                artworkUrl: obj.thumbnail || null,
-                                sourceName: "soundcloud",
-                            },
-                            requester,
-                        );
-                    } catch {
-                        return null;
-                    }
-                })
+        return searchSoundCloudTracks(cleanQuery, { limit, requester });
+    }
+
+    const sourceLabel = engine === "youtube" ? "youtube" : "youtubeMusic";
+
+    // For standard YouTube searches, yt-search scrapes public web results fast without InnerTube rate limits
+    if (sourceLabel === "youtube") {
+        try {
+            const ytsRes = await yts(cleanQuery);
+            const tracks = (ytsRes?.videos || [])
+                .slice(0, limit)
+                .map((v) => mapYtSearchItemToTrack(v, "youtube", requester))
                 .filter(Boolean);
             if (tracks.length > 0) {
                 return { playlistName: undefined, tracks, type: RainlinkSearchResultType.SEARCH };
             }
+        } catch (err) {
+            Logger.debug(`[DirectYouTube] yt-search failed: ${err?.message || err}`);
         }
-        return { playlistName: undefined, tracks: [], type: RainlinkSearchResultType.SEARCH };
     }
 
-    const sourceLabel = engine === "youtube" ? "youtube" : "youtubeMusic";
     const ytdl = getYtdlClient();
 
     // Tier 1: @distube/ytdl-core discovery
@@ -414,7 +568,7 @@ async function searchTracks(rawQuery, options = {}) {
         Logger.debug(`[DirectYouTube] youtubei.js search failed: ${err?.message || err}`);
     }
 
-    // Tier 3: yt-search
+    // Tier 3: yt-search fallback
     try {
         const ytsRes = await yts(cleanQuery);
         const tracks = (ytsRes?.videos || [])
@@ -466,9 +620,9 @@ async function searchTracks(rawQuery, options = {}) {
 }
 
 async function resolveYoutubeVideo(videoId, sourceLabel, requester) {
-    const ytdl = getYtdlClient();
+    const ytdl = getStreamYtdlClient();
 
-    // Tier 1: @distube/ytdl-core getInfo (cached for immediate playback!)
+    // Tier 1: @distube/ytdl-core getInfo (VisionOS default — fast, no player.js solver needed)
     try {
         const info = getCachedVideoInfo(videoId) || (await ytdl.getInfo(videoId));
         if (info?.videoDetails) {
@@ -497,30 +651,36 @@ async function resolveYoutubeVideo(videoId, sourceLabel, requester) {
         Logger.debug(`[DirectYouTube] ytdl.getInfo(${videoId}) failed: ${err?.message || err}`);
     }
 
-    // Tier 2: youtubei.js
+    // Tier 2: youtubei.js across resilient clients
     try {
         const yt = await getInnertubeClient();
-        const info = await yt.getBasicInfo(videoId);
-        const bi = info?.basic_info;
-        if (bi?.title) {
-            const isLive = Boolean(bi.is_live);
-            const track = createDirectTrack(
-                {
-                    identifier: bi.id || videoId,
-                    title: bi.title,
-                    author: bi.author || bi.channel?.name || "Unknown",
-                    duration: isLive ? 0 : Math.max(0, Math.round(Number(bi.duration || 0) * 1000)),
-                    isStream: isLive,
-                    uri:
-                        sourceLabel === "youtubeMusic"
-                            ? `https://music.youtube.com/watch?v=${videoId}`
-                            : `https://www.youtube.com/watch?v=${videoId}`,
-                    artworkUrl: pickBestThumbnail(bi.thumbnail, videoId),
-                    sourceName: sourceLabel,
-                },
-                requester,
-            );
-            return { playlistName: undefined, tracks: [track], type: RainlinkSearchResultType.TRACK };
+        for (const client of ["ANDROID_VR", "IOS", "VISIONOS", "WEB"]) {
+            try {
+                const info = await yt.getBasicInfo(videoId, { client });
+                const bi = info?.basic_info;
+                if (bi?.title) {
+                    const isLive = Boolean(bi.is_live);
+                    const track = createDirectTrack(
+                        {
+                            identifier: bi.id || videoId,
+                            title: bi.title,
+                            author: bi.author || bi.channel?.name || "Unknown",
+                            duration: isLive ? 0 : Math.max(0, Math.round(Number(bi.duration || 0) * 1000)),
+                            isStream: isLive,
+                            uri:
+                                sourceLabel === "youtubeMusic"
+                                    ? `https://music.youtube.com/watch?v=${videoId}`
+                                    : `https://www.youtube.com/watch?v=${videoId}`,
+                            artworkUrl: pickBestThumbnail(bi.thumbnail, videoId),
+                            sourceName: sourceLabel,
+                        },
+                        requester,
+                    );
+                    return { playlistName: undefined, tracks: [track], type: RainlinkSearchResultType.TRACK };
+                }
+            } catch {
+                // Try next client
+            }
         }
     } catch (err) {
         Logger.debug(`[DirectYouTube] youtubei.js getBasicInfo(${videoId}) failed: ${err?.message || err}`);
@@ -713,7 +873,6 @@ async function resolveUrl(rawUrl, options = {}) {
             if (plRes?.tracks?.length > 0) {
                 return plRes;
             }
-            // Fall back to the single video if playlist was private/unresolvable
             if (ytParsed.videoId) {
                 return resolveYoutubeVideo(ytParsed.videoId, sourceLabel, requester);
             }
@@ -725,12 +884,14 @@ async function resolveUrl(rawUrl, options = {}) {
         return { playlistName: undefined, tracks: [], type: RainlinkSearchResultType.SEARCH };
     }
 
-    // 2. SoundCloud / Bandcamp URLs via yt-dlp or oEmbed -> YouTube mirror
-    if (/^https?:\/\/(?:(?:www|m|on)\.)?soundcloud\.com\/.+/i.test(url) || /^https?:\/\/[a-z0-9-]+\.bandcamp\.com\//i.test(url)) {
-        const maxTracks = Math.min(Math.max(Number.parseInt(process.env.MAX_PLAYLIST_TRACKS || "500", 10) || 500, 20), 1000);
-        const isSc = /soundcloud\.com/i.test(url);
-        const sourceLabel = isSc ? "soundcloud" : "bandcamp";
+    // 2. SoundCloud URLs (pure Node.js v2 + yt-dlp fallback)
+    if (parseSoundCloudUrl(url)) {
+        return resolveSoundCloudUrl(url, { requester });
+    }
 
+    // 3. Bandcamp URLs via yt-dlp when available
+    if (/^https?:\/\/[a-z0-9-]+\.bandcamp\.com\//i.test(url)) {
+        const maxTracks = Math.min(Math.max(Number.parseInt(process.env.MAX_PLAYLIST_TRACKS || "500", 10) || 500, 20), 1000);
         const raw = await runYtDlpJson(["--flat-playlist", "--dump-single-json", "--playlist-end", String(maxTracks), "--no-warnings", url]);
         if (raw) {
             try {
@@ -748,7 +909,7 @@ async function resolveUrl(rawUrl, options = {}) {
                                           isStream: false,
                                           uri: e.webpage_url || e.url || url,
                                           artworkUrl: e.thumbnail || null,
-                                          sourceName: sourceLabel,
+                                          sourceName: "bandcamp",
                                       },
                                       requester,
                                   )
@@ -756,7 +917,7 @@ async function resolveUrl(rawUrl, options = {}) {
                         )
                         .filter(Boolean);
                     if (tracks.length > 0) {
-                        return { playlistName: obj.title || "Playlist", tracks, type: RainlinkSearchResultType.PLAYLIST };
+                        return { playlistName: obj.title || "Bandcamp Album", tracks, type: RainlinkSearchResultType.PLAYLIST };
                     }
                 } else if (obj?.title) {
                     const track = createDirectTrack(
@@ -768,49 +929,22 @@ async function resolveUrl(rawUrl, options = {}) {
                             isStream: Boolean(obj.is_live),
                             uri: obj.webpage_url || url,
                             artworkUrl: obj.thumbnail || null,
-                            sourceName: sourceLabel,
+                            sourceName: "bandcamp",
                         },
                         requester,
                     );
                     return { playlistName: undefined, tracks: [track], type: RainlinkSearchResultType.TRACK };
                 }
             } catch {
-                // Fall through to oEmbed fallback
+                // Fall through
             }
         }
-
-        if (isSc) {
-            try {
-                const oembedRes = await fetch(`https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(url)}`, {
-                    signal: AbortSignal.timeout(5000),
-                });
-                if (oembedRes.ok) {
-                    const meta = await oembedRes.json();
-                    const q = [meta.author_name, meta.title].filter(Boolean).join(" - ");
-                    if (q) {
-                        const mirrored = await searchTracks(q, { engine: "youtubeMusic", limit: 3, requester });
-                        if (mirrored?.tracks?.length) {
-                            const chosen = mirrored.tracks[0];
-                            chosen.pluginInfo = {
-                                ...(chosen.pluginInfo || {}),
-                                originalSource: "soundcloud",
-                                originalUri: url,
-                                resolvedVia: "youtubeMusic",
-                            };
-                            return { playlistName: undefined, tracks: [chosen], type: RainlinkSearchResultType.TRACK };
-                        }
-                    }
-                }
-            } catch {
-                // Ignore oEmbed failure
-            }
-        }
-
         return { playlistName: undefined, tracks: [], type: RainlinkSearchResultType.SEARCH };
     }
 
-    // 3. Direct HTTP/HTTPS Audio URL (.mp3, .ogg, .flac, .m4a, .m3u8, etc.)
+    // 4. Direct HTTP/HTTPS Audio URL (.mp3, .ogg, .flac, .m4a, .m3u8, etc.)
     if (/^https?:\/\/\S+$/i.test(url)) {
+        assertSafeHttpUrl(url);
         let filename = "Direct Audio Stream";
         try {
             const parsed = new URL(url);
@@ -839,17 +973,342 @@ async function resolveUrl(rawUrl, options = {}) {
     return searchTracks(url, options);
 }
 
+function getClientStreamHeaders(clientName) {
+    switch (clientName) {
+        case "ANDROID_VR":
+            return { "User-Agent": Constants.CLIENTS.ANDROID_VR.USER_AGENT };
+        case "IOS":
+            return { "User-Agent": Constants.CLIENTS.IOS.USER_AGENT };
+        case "VISIONOS":
+            return { "User-Agent": Constants.CLIENTS.VISIONOS.USER_AGENT };
+        case "ANDROID":
+        case "YTMUSIC_ANDROID":
+            return { "User-Agent": Constants.CLIENTS.ANDROID.USER_AGENT };
+        case "TV":
+        case "TV_EMBEDDED":
+            return { ...Constants.STREAM_HEADERS, "User-Agent": Constants.CLIENTS.TV.USER_AGENT };
+        default:
+            return { ...Constants.STREAM_HEADERS, "User-Agent": DESKTOP_CHROME_UA };
+    }
+}
+
+function createRangedHttpStream(streamUrl, { headers = {}, contentLength = 0, fetchFn = globalThis.fetch } = {}) {
+    const safeUrl = assertSafeHttpUrl(streamUrl);
+    const totalLen = Number.isFinite(Number(contentLength)) && Number(contentLength) > 0 ? Number(contentLength) : null;
+    const isGoogleVideo = (() => {
+        try {
+            return new URL(safeUrl).hostname.endsWith("googlevideo.com");
+        } catch {
+            return false;
+        }
+    })();
+
+    const controller = new AbortController();
+    let position = 0;
+
+    async function* generateChunks() {
+        if (!isGoogleVideo) {
+            const res = await fetchFn(safeUrl, {
+                headers,
+                redirect: "follow",
+                signal: controller.signal,
+            });
+            if (!res.ok || !res.body) {
+                throw new Error(`HTTP ${res.status} from audio CDN`);
+            }
+            const reader = res.body.getReader();
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.length > 0) {
+                    position += value.length;
+                    yield value;
+                }
+            }
+            return;
+        }
+
+        const lastByte = totalLen !== null ? totalLen - 1 : Infinity;
+        while (position <= lastByte) {
+            const windowEnd = Math.min(position + RANGED_CHUNK_SIZE - 1, lastByte);
+            const sep = safeUrl.includes("?") ? "&" : "?";
+            const rangeUrl = Number.isFinite(windowEnd)
+                ? `${safeUrl}${sep}range=${position}-${windowEnd}`
+                : `${safeUrl}${sep}range=${position}-`;
+
+            const res = await fetchFn(rangeUrl, {
+                headers,
+                redirect: "follow",
+                signal: controller.signal,
+            });
+
+            if (res.status === 400 && position > 0 && totalLen === null) {
+                try {
+                    await res.body?.cancel();
+                } catch {
+                    // Ignore
+                }
+                return;
+            }
+            if (!res.ok || !res.body) {
+                throw new Error(`HTTP ${res.status} from YouTube CDN`);
+            }
+
+            let windowBytes = 0;
+            const reader = res.body.getReader();
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (!value || value.length === 0) continue;
+                windowBytes += value.length;
+                position += value.length;
+                yield value;
+            }
+
+            if (windowBytes === 0) {
+                if (position === 0) {
+                    throw new Error("YouTube CDN returned an empty audio response.");
+                }
+                return;
+            }
+            if (totalLen === null && windowBytes < RANGED_CHUNK_SIZE) {
+                return;
+            }
+        }
+    }
+
+    const gen = generateChunks();
+    return new Readable({
+        read() {
+            gen.next().then(
+                (res) => this.push(res.done ? null : res.value),
+                (err) => {
+                    if (!controller.signal.aborted) {
+                        this.destroy(err instanceof Error ? err : new Error(String(err)));
+                    }
+                },
+            );
+        },
+        destroy(err, cb) {
+            controller.abort(err ?? undefined);
+            gen.return().catch(() => {});
+            cb(err);
+        },
+    });
+}
+
+function pickYoutubeiAudioFormat(info, preferOpusDirect, hasFfmpeg) {
+    const tryPick = (opts) => {
+        try {
+            return info.chooseFormat(opts);
+        } catch {
+            return null;
+        }
+    };
+
+    return (
+        (preferOpusDirect ? tryPick({ type: "audio", quality: "best", format: "webm" }) : null) ||
+        tryPick({ type: "audio", quality: "best", format: "any" }) ||
+        (hasFfmpeg ? tryPick({ type: "video+audio", quality: "bestefficiency", format: "any" }) : null)
+    );
+}
+
+async function openYoutubeiMultiClientStream(videoId, { preferOpusDirect, hasFfmpeg, errors }) {
+    const yt = await getInnertubeClient();
+    const customOrder = String(process.env.YOUTUBE_INNERTUBE_CLIENTS || "")
+        .split(",")
+        .map((c) => c.trim().toUpperCase())
+        .filter(Boolean);
+    const clients = customOrder.length > 0 ? customOrder : DEFAULT_INNERTUBE_CLIENT_ORDER;
+
+    for (const clientName of clients) {
+        try {
+            const info = await yt.getBasicInfo(videoId, { client: clientName });
+            const status = info?.playability_status?.status;
+            if (status && status !== "OK") {
+                const reason = info?.playability_status?.reason || status;
+                errors.push(`youtubei(${clientName}): ${reason}`);
+                continue;
+            }
+
+            const isLive = Boolean(info?.basic_info?.is_live);
+            const hlsUrl = info?.streaming_data?.hls_manifest_url;
+            if ((isLive || !info?.streaming_data?.adaptive_formats?.length) && hlsUrl && hasFfmpeg) {
+                const safeHls = assertSafeHttpUrl(hlsUrl);
+                const probe = await fetch(safeHls, {
+                    headers: getClientStreamHeaders(clientName),
+                    signal: AbortSignal.timeout(6000),
+                });
+                if (probe.ok) {
+                    return {
+                        inputStream: null,
+                        directUrl: safeHls,
+                        alreadySeekedInSource: false,
+                        cleanupExtras: null,
+                    };
+                }
+            }
+
+            const format = pickYoutubeiAudioFormat(info, preferOpusDirect, hasFfmpeg);
+            if (!format) {
+                errors.push(`youtubei(${clientName}): no audio format`);
+                continue;
+            }
+
+            let decipheredUrl = "";
+            try {
+                decipheredUrl = await format.decipher(yt.session.player);
+            } catch (decErr) {
+                if (format.url && !format.signature_cipher && !format.cipher) {
+                    decipheredUrl = format.url;
+                } else {
+                    throw decErr;
+                }
+            }
+
+            if (!decipheredUrl) {
+                errors.push(`youtubei(${clientName}): empty format url`);
+                continue;
+            }
+
+            const streamUrl = assertSafeHttpUrl(decipheredUrl);
+            const headers = getClientStreamHeaders(clientName);
+            const rawStream = createRangedHttpStream(streamUrl, {
+                headers,
+                contentLength: format.content_length || 0,
+                fetchFn: yt.session?.http?.fetch_function || globalThis.fetch,
+            });
+            const inputStream = await waitForReadableFirstBytes(rawStream, 10000);
+            return {
+                inputStream,
+                directUrl: null,
+                alreadySeekedInSource: false,
+                cleanupExtras: null,
+            };
+        } catch (err) {
+            errors.push(`youtubei(${clientName}): ${err?.message || err}`);
+        }
+    }
+
+    return null;
+}
+
+function parseInstanceList(envVal, defaults) {
+    const raw = String(envVal || "").trim();
+    if (raw.toLowerCase() === "disabled" || raw.toLowerCase() === "none" || raw === "false") {
+        return [];
+    }
+    if (raw) {
+        return raw
+            .split(",")
+            .map((s) => s.trim().replace(/\/+$/, ""))
+            .filter((s) => /^https?:\/\//i.test(s));
+    }
+    return defaults;
+}
+
+async function openPipedOrInvidiousStream(videoId, { preferOpusDirect, errors }) {
+    const pipedInstances = parseInstanceList(process.env.PIPED_INSTANCES, DEFAULT_PIPED_INSTANCES);
+    const invidiousInstances = parseInstanceList(process.env.INVIDIOUS_INSTANCES, DEFAULT_INVIDIOUS_INSTANCES);
+
+    for (const base of pipedInstances) {
+        try {
+            const safeBase = assertSafeHttpUrl(base).replace(/\/+$/, "");
+            const res = await fetch(`${safeBase}/streams/${encodeURIComponent(videoId)}`, {
+                headers: { "User-Agent": DESKTOP_CHROME_UA, Accept: "application/json" },
+                signal: AbortSignal.timeout(4000),
+            });
+            if (!res.ok) continue;
+            const data = await res.json();
+            const streams = Array.isArray(data?.audioStreams) ? data.audioStreams : [];
+            const candidates = streams
+                .filter((s) => s?.url && !s.videoOnly)
+                .sort((a, b) => {
+                    if (preferOpusDirect) {
+                        const aOpus = /opus/i.test(String(a.codec || a.mimeType || "")) ? 1 : 0;
+                        const bOpus = /opus/i.test(String(b.codec || b.mimeType || "")) ? 1 : 0;
+                        if (aOpus !== bOpus) return bOpus - aOpus;
+                    }
+                    return Number(b.bitrate || 0) - Number(a.bitrate || 0);
+                });
+
+            for (const cand of candidates.slice(0, 2)) {
+                try {
+                    const streamUrl = assertSafeHttpUrl(cand.url);
+                    const rawStream = createRangedHttpStream(streamUrl, {
+                        headers: { "User-Agent": DESKTOP_CHROME_UA },
+                    });
+                    const inputStream = await waitForReadableFirstBytes(rawStream, 8000);
+                    return {
+                        inputStream,
+                        directUrl: null,
+                        alreadySeekedInSource: false,
+                        cleanupExtras: null,
+                    };
+                } catch {
+                    // Try next audio stream
+                }
+            }
+        } catch (err) {
+            errors.push(`piped(${base}): ${err?.message || err}`);
+        }
+    }
+
+    for (const base of invidiousInstances) {
+        try {
+            const safeBase = assertSafeHttpUrl(base).replace(/\/+$/, "");
+            const res = await fetch(`${safeBase}/api/v1/videos/${encodeURIComponent(videoId)}`, {
+                headers: { "User-Agent": DESKTOP_CHROME_UA, Accept: "application/json" },
+                signal: AbortSignal.timeout(4000),
+            });
+            if (!res.ok) continue;
+            const data = await res.json();
+            const formats = Array.isArray(data?.adaptiveFormats) ? data.adaptiveFormats : [];
+            const candidates = formats
+                .filter((f) => f?.url && String(f.type || "").startsWith("audio/"))
+                .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
+
+            for (const cand of candidates.slice(0, 2)) {
+                try {
+                    const streamUrl = assertSafeHttpUrl(cand.url);
+                    const rawStream = createRangedHttpStream(streamUrl, {
+                        headers: { "User-Agent": DESKTOP_CHROME_UA },
+                    });
+                    const inputStream = await waitForReadableFirstBytes(rawStream, 8000);
+                    return {
+                        inputStream,
+                        directUrl: null,
+                        alreadySeekedInSource: false,
+                        cleanupExtras: null,
+                    };
+                } catch {
+                    // Try next format
+                }
+            }
+        } catch (err) {
+            errors.push(`invidious(${base}): ${err?.message || err}`);
+        }
+    }
+
+    return null;
+}
+
 /**
  * Opens an audio stream for playback on `@discordjs/voice`.
  * Automatically cascades across:
- *   1. `@distube/ytdl-core` (SABR + PoToken + range retries)
- *   2. `youtubei.js` InnerTube stream
- *   3. `yt-dlp` CLI pipe (when installed)
+ *   - Direct HTTP/HLS streams (source=http)
+ *   - Pure Node.js SoundCloud v2 engine (source=soundcloud)
+ *   - YouTube multi-tier pipeline:
+ *       1. `@distube/ytdl-core` (VisionOS playerless client first — avoids broken player.js)
+ *       2. `youtubei.js` multi-client rotation (`ANDROID_VR`, `IOS`, `VISIONOS`, `TV_EMBEDDED`, `WEB_EMBEDDED`, ...)
+ *       3. Piped / Invidious public edge audio fallback
+ *       4. `yt-dlp` CLI fallback (if installed)
  * Validates that real audio bytes arrive BEFORE returning so upstream errors trigger fallback cleanly.
  */
 async function openTrackStream(track, options = {}) {
     const startTimeMs = Math.max(0, Number(options.startTimeMs || 0));
     const preferOpusDirect = Boolean(options.preferOpusDirect);
+    const hasFfmpeg = !preferOpusDirect;
     const targetUrl = String(track?.realUri || track?.uri || "").trim();
 
     if (!targetUrl) {
@@ -858,6 +1317,7 @@ async function openTrackStream(track, options = {}) {
 
     // Direct HTTP / HLS audio URLs -> FFmpeg streams directly via HTTP reconnect flags
     if (track?.source === "http") {
+        assertSafeHttpUrl(targetUrl);
         return {
             inputStream: null,
             directUrl: targetUrl,
@@ -867,9 +1327,18 @@ async function openTrackStream(track, options = {}) {
     }
 
     const ytParsed = parseYoutubeUrl(targetUrl);
-    const videoId = ytParsed?.videoId || (/^[A-Za-z0-9_-]{11}$/.test(String(track?.identifier || "")) ? track.identifier : null);
+    const videoId =
+        ytParsed?.videoId ||
+        (!parseSoundCloudUrl(targetUrl) && track?.source !== "soundcloud" && /^[A-Za-z0-9_-]{11}$/.test(String(track?.identifier || ""))
+            ? track.identifier
+            : null);
 
-    // SoundCloud / Bandcamp -> yt-dlp stdout pipe
+    // SoundCloud (Native Pure Node.js v2 API + yt-dlp fallback)
+    if (!videoId && (track?.source === "soundcloud" || parseSoundCloudUrl(targetUrl))) {
+        return openSoundCloudStream(track, { startTimeMs, preferOpusDirect });
+    }
+
+    // Bandcamp / other non-YouTube sources -> yt-dlp stdout pipe
     if (!videoId) {
         const ytdlpCmd = resolveYtDlpBinary();
         if (!ytdlpCmd) {
@@ -898,9 +1367,9 @@ async function openTrackStream(track, options = {}) {
 
     const errors = [];
 
-    // Tier 1: @distube/ytdl-core
+    // Tier 1: @distube/ytdl-core (VisionOS client requires no player.js solver!)
     try {
-        const ytdl = getYtdlClient();
+        const ytdl = getStreamYtdlClient();
         const info = getCachedVideoInfo(videoId) || (await ytdl.getInfo(videoId));
         setCachedVideoInfo(videoId, info);
 
@@ -924,7 +1393,7 @@ async function openTrackStream(track, options = {}) {
             ...(useSourceSeek ? { startTimeMs } : {}),
         });
 
-        const inputStream = await waitForReadableFirstBytes(rawStream, 14000);
+        const inputStream = await waitForReadableFirstBytes(rawStream, 10000);
         return {
             inputStream,
             directUrl: null,
@@ -936,34 +1405,36 @@ async function openTrackStream(track, options = {}) {
         Logger.debug(`[DirectYouTube] Tier 1 stream failed (${videoId}): ${err?.message || err}`);
     }
 
-    // Tier 2: youtubei.js download()
-    try {
-        const yt = await getInnertubeClient();
-        const webStream = await yt.download(videoId, {
-            type: "audio",
-            quality: "best",
-            format: preferOpusDirect ? "webm" : "any",
-        });
-        const nodeStream = Readable.fromWeb(webStream);
-        const inputStream = await waitForReadableFirstBytes(nodeStream, 14000);
-        return {
-            inputStream,
-            directUrl: null,
-            alreadySeekedInSource: false,
-            cleanupExtras: null,
-        };
-    } catch (err) {
-        errors.push(`youtubei.js: ${err?.message || err}`);
-        Logger.debug(`[DirectYouTube] Tier 2 stream failed (${videoId}): ${err?.message || err}`);
+    // Tier 2: youtubei.js multi-client rotation (ANDROID_VR, IOS, VISIONOS, TV_EMBEDDED, WEB_EMBEDDED, ...)
+    const ytJsResult = await openYoutubeiMultiClientStream(videoId, { preferOpusDirect, hasFfmpeg, errors });
+    if (ytJsResult) {
+        return ytJsResult;
     }
 
-    // Tier 3: yt-dlp CLI fallback (if installed)
+    // Tier 3: Piped / Invidious public edge audio fallback
+    const edgeResult = await openPipedOrInvidiousStream(videoId, { preferOpusDirect, errors });
+    if (edgeResult) {
+        return edgeResult;
+    }
+
+    // Tier 4: yt-dlp CLI fallback (if installed)
     const ytdlpCmd = resolveYtDlpBinary();
     if (ytdlpCmd) {
         try {
             const proc = ChildProcess.spawn(
                 ytdlpCmd,
-                ["-f", "bestaudio/best", "-o", "-", "--no-playlist", "--no-warnings", "--quiet", `https://www.youtube.com/watch?v=${videoId}`],
+                [
+                    "--extractor-args",
+                    "youtube:player_client=android_vr,ios,tv_embedded",
+                    "-f",
+                    "bestaudio/best",
+                    "-o",
+                    "-",
+                    "--no-playlist",
+                    "--no-warnings",
+                    "--quiet",
+                    `https://www.youtube.com/watch?v=${videoId}`,
+                ],
                 { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
             );
             const inputStream = await waitForReadableFirstBytes(proc.stdout, 15000);
@@ -986,7 +1457,8 @@ async function openTrackStream(track, options = {}) {
         }
     }
 
-    throw new Error(`Unable to open YouTube audio stream (${errors.join(" | ")})`);
+    const summaryErrors = errors.slice(0, 5).join(" | ");
+    throw new Error(`Unable to open YouTube audio stream (${summaryErrors})`);
 }
 
 module.exports = {
@@ -998,6 +1470,7 @@ module.exports = {
     openTrackStream,
     getYtdlClient,
     getInnertubeClient,
+    ensureYoutubeJsEvaluator,
 };
 
 /**

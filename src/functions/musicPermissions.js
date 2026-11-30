@@ -360,7 +360,7 @@ async function startPlayerIfIdle(client, player, options = {}) {
     );
     const waitForStart = Boolean(options.waitForTrackStart && hasLiveWsNode);
     const timeoutMs = isDirectEngine
-        ? Math.max(15000, Number(options.timeoutMs || 15000))
+        ? Math.max(22000, Number(options.timeoutMs || 22000))
         : Math.max(1500, Number(options.timeoutMs || 9000));
 
     if (!waitForStart) {

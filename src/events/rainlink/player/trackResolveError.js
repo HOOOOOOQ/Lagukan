@@ -20,6 +20,7 @@ module.exports = async (client, player, track, message) => {
         return;
     }
 
+    const wasAwaitingInitialStart = Boolean(player._awaitingInitialTrackStart);
     const guild = client.guilds.cache.get(player.guildId);
     Logger.music("error", `Track resolve error in ${guild?.name || "Unknown"}`, {
         guildId: player.guildId,
@@ -48,7 +49,7 @@ module.exports = async (client, player, track, message) => {
     }
 
     // Note: RainlinkPlayer#play() automatically advances to the next track or emits queueEmpty on trackResolveError
-    if (player._awaitingInitialTrackStart && player.queue.isEmpty) {
+    if (wasAwaitingInitialStart && player.queue.isEmpty) {
         return;
     }
 

@@ -49,6 +49,7 @@ module.exports = async (client, player, data) => {
         return;
     }
 
+    const wasAwaitingInitialStart = Boolean(player._awaitingInitialTrackStart);
     const guild = client.guilds.cache.get(player.guildId);
     const errText = data?.exception?.message || data?.message || "Playback exception";
     Logger.music("error", `Player playback exception in ${guild?.name || "Unknown"}`, {
@@ -79,6 +80,13 @@ module.exports = async (client, player, data) => {
         if (channel) await channel.send({ embeds: [embed] }).catch(() => {});
         if (player.state !== PLAYER_STATE_DESTROYED && !player.sudoDestroy) {
             await Promise.resolve(player.stop()).catch(() => {});
+        }
+        return;
+    }
+
+    if (wasAwaitingInitialStart && player.queue.isEmpty) {
+        if (player.state !== PLAYER_STATE_DESTROYED && !player.sudoDestroy) {
+            await Promise.resolve(player.skip()).catch(() => {});
         }
         return;
     }

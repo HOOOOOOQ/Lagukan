@@ -105,7 +105,7 @@ async function enqueueSingleTrackAndRespond(client, interaction, track) {
         userId: interaction.user?.id,
         command: "play",
         waitForTrackStart: true,
-        timeoutMs: client.config?.lavalinkEnabled ? 9000 : 15000,
+        timeoutMs: client.config?.lavalinkEnabled ? 9000 : 22000,
     });
 
     if (!outcome.ok) {
@@ -214,7 +214,7 @@ async function enqueuePlaylistAndRespond(client, interaction, searchResult) {
             userId: interaction.user?.id,
             command: "play_playlist",
             waitForTrackStart: true,
-            timeoutMs: client.config?.lavalinkEnabled ? 9000 : 15000,
+            timeoutMs: client.config?.lavalinkEnabled ? 9000 : 22000,
         });
 
         if (!outcome.ok) {
@@ -233,7 +233,7 @@ async function enqueuePlaylistAndRespond(client, interaction, searchResult) {
     const totalDurationMs = searchResult.tracks.slice(0, staged.totalScheduled).reduce((acc, t) => acc + Number(t.duration || 0), 0);
     const firstTrack = searchResult.tracks[0];
     const sourceLabel = formatTrackSourceLabel(firstTrack);
-    const audioEngineNote = client.config?.lavalinkEnabled ? "supported Lavalink sources" : "built-in Direct Voice engine (YouTube)";
+    const audioEngineNote = client.config?.lavalinkEnabled ? "supported Lavalink sources" : "built-in Direct Voice engine (YouTube & SoundCloud)";
 
     const embed = new EmbedBuilder()
         .setColor(embedColor)
