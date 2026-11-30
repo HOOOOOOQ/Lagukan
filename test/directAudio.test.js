@@ -32,6 +32,19 @@ const {
     _setFetchImplForTest: setMultiFetchForTest,
 } = require("../src/functions/directAudio/multiSourceEngine.js");
 const {
+    searchAudiusTracks,
+    openAudiusStream,
+    resolveBandcampUrl,
+    openBandcampStream,
+    _setFetchImplForTest: setOpenProvidersFetchForTest,
+    _resetHostCacheForTest: resetOpenProvidersCacheForTest,
+} = require("../src/functions/directAudio/openMusicProviders.js");
+const {
+    openExternalAudioConverterStream,
+    _setFetchImplForTest: setConverterFetchForTest,
+    _resetConverterCacheForTest: resetConverterCacheForTest,
+} = require("../src/functions/directAudio/externalConverter.js");
+const {
     DirectRainlinkManager,
     STATE_CONNECTED,
     STATE_DESTROYED,
@@ -1006,4 +1019,302 @@ test("DirectRainlinkManager.search honors explicit search prefixes even when def
         _resetClientIdCacheForTest();
         await manager.destroyAll();
     }
+});
+
+test("soundcloudEngine skips 401 client_id candidates and recovers from /tracks 404 via __sc_hydration", async () => {
+    _resetClientIdCacheForTest();
+    const badClientId = "BadAnalyticsClient12345678901234";
+    const validClientId = "ValidSoundCloudId123456789012345";
+
+    setScFetchForTest(async (url) => {
+        const str = String(url);
+        if (str === "https://soundcloud.com/") {
+            return new Response(
+                `<script src="https://a-v2.sndcdn.com/assets/bad.js"></script><script src="https://a-v2.sndcdn.com/assets/good.js"></script>`,
+                { status: 200 },
+            );
+        }
+        if (str.includes("good.js")) {
+            return new Response(`var a={client_id:"${badClientId}"};var b={client_id:"${validClientId}"};`, { status: 200 });
+        }
+        if (str.includes("bad.js")) {
+            return new Response("", { status: 200 });
+        }
+        if (str.includes("/search/tracks")) {
+            if (str.includes(badClientId)) return new Response("Unauthorized", { status: 401 });
+            if (str.includes(validClientId)) return Response.json({ collection: [] });
+        }
+        if (str.includes("/tracks/999") || str.includes("/resolve?")) {
+            return new Response("Not Found", { status: 404 });
+        }
+        if (str === "https://soundcloud.com/artist/recovered-track") {
+            const hydration = [
+                {
+                    hydratable: "sound",
+                    data: {
+                        id: 999,
+                        title: "Recovered Track",
+                        media: {
+                            transcodings: [
+                                {
+                                    url: "https://api-v2.soundcloud.com/media/999/prog",
+                                    format: { protocol: "progressive", mime_type: "audio/mpeg" },
+                                },
+                            ],
+                        },
+                    },
+                },
+            ];
+            return new Response(`<script>window.__sc_hydration = ${JSON.stringify(hydration)};</script>`, { status: 200 });
+        }
+        if (str.includes("/media/999/prog") && str.includes(validClientId)) {
+            return Response.json({ url: "https://cf-media.sndcdn.com/hydrated-999.mp3" });
+        }
+        if (str === "https://cf-media.sndcdn.com/hydrated-999.mp3") {
+            return new Response(Buffer.from("sc-hydration-mp3"), { status: 200 });
+        }
+        return new Response("Not Found", { status: 404 });
+    });
+
+    try {
+        const cid = await discoverSoundCloudClientId();
+        assert.equal(cid, validClientId);
+
+        const streamRes = await openSoundCloudStream({
+            identifier: "999",
+            title: "Recovered Track",
+            author: "Artist",
+            uri: "https://soundcloud.com/artist/recovered-track",
+            realUri: "https://soundcloud.com/artist/recovered-track",
+            source: "soundcloud",
+        });
+        const chunks = [];
+        for await (const c of streamRes.inputStream) chunks.push(c);
+        assert.equal(Buffer.concat(chunks).toString("utf8"), "sc-hydration-mp3");
+    } finally {
+        setScFetchForTest(null);
+        _resetClientIdCacheForTest();
+    }
+});
+
+test("openMusicProviders searches and streams Audius and resolves/streams Bandcamp without yt-dlp", async () => {
+    resetOpenProvidersCacheForTest();
+    setOpenProvidersFetchForTest(async (url) => {
+        const str = String(url);
+        if (str === "https://api.audius.co") {
+            return Response.json({ data: ["https://discoveryprovider.audius.co"] });
+        }
+        if (str.includes("/v1/tracks/search")) {
+            return Response.json({
+                data: [
+                    {
+                        id: "au-42",
+                        title: "Hope Remix",
+                        duration: 185,
+                        permalink: "/dj/hope-remix",
+                        is_streamable: true,
+                        user: { name: "DJ Test" },
+                        artwork: { "480x480": "https://cdn.audius.co/art.jpg" },
+                    },
+                ],
+            });
+        }
+        if (str.includes("/v1/tracks/au-42/stream")) {
+            return new Response(Buffer.from("audius-mp3-stream"), {
+                status: 200,
+                headers: { "content-type": "audio/mpeg" },
+            });
+        }
+        if (str === "https://artist.bandcamp.com/track/demo") {
+            const tralbum = {
+                artist: "Indie Band",
+                art_id: 12345,
+                trackinfo: [
+                    {
+                        track_id: 555,
+                        title: "Demo Song",
+                        duration: 140,
+                        title_link: "/track/demo",
+                        file: { "mp3-128": "https://t4.bcbits.com/stream/demo-128.mp3" },
+                    },
+                ],
+            };
+            const escaped = JSON.stringify(tralbum).replace(/"/g, "&quot;");
+            return new Response(`<div data-tralbum="${escaped}"></div>`, { status: 200 });
+        }
+        if (str === "https://t4.bcbits.com/stream/demo-128.mp3") {
+            return new Response(Buffer.from("bandcamp-mp3-stream"), {
+                status: 200,
+                headers: { "content-type": "audio/mpeg" },
+            });
+        }
+        return new Response("Not Found", { status: 404 });
+    });
+
+    try {
+        const auSearch = await searchAudiusTracks("Hope", { requester: { id: "u-1" } });
+        assert.equal(auSearch.tracks.length, 1);
+        assert.equal(auSearch.tracks[0].source, "audius");
+
+        const auStream = await openAudiusStream(auSearch.tracks[0]);
+        const auChunks = [];
+        for await (const c of auStream.inputStream) auChunks.push(c);
+        assert.equal(Buffer.concat(auChunks).toString("utf8"), "audius-mp3-stream");
+
+        const bcRes = await resolveBandcampUrl("https://artist.bandcamp.com/track/demo", { requester: { id: "u-1" } });
+        assert.equal(bcRes.tracks.length, 1);
+        assert.equal(bcRes.tracks[0].source, "bandcamp");
+
+        const bcStream = await openBandcampStream(bcRes.tracks[0]);
+        const bcChunks = [];
+        for await (const c of bcStream.inputStream) bcChunks.push(c);
+        assert.equal(Buffer.concat(bcChunks).toString("utf8"), "bandcamp-mp3-stream");
+    } finally {
+        setOpenProvidersFetchForTest(null);
+        resetOpenProvidersCacheForTest();
+    }
+});
+
+test("externalConverter opens Cobalt v10 tunnel MP3 streams and rejects HTML or private SSRF targets", async () => {
+    resetConverterCacheForTest();
+    const savedCobaltUrl = process.env.COBALT_API_URL;
+    const savedPublicFallback = process.env.COBALT_PUBLIC_FALLBACK;
+    const savedMp3Api = process.env.YT_MP3_API_URL;
+
+    process.env.COBALT_PUBLIC_FALLBACK = "false";
+    process.env.COBALT_API_URL = "https://cobalt.example.com";
+    delete process.env.YT_MP3_API_URL;
+
+    let mode = "ok";
+    setConverterFetchForTest(async (url, init) => {
+        const str = String(url);
+        if (str === "https://cobalt.example.com/" && init?.method === "POST") {
+            if (mode === "ssrf") {
+                return Response.json({ status: "tunnel", url: "http://127.0.0.1/evil.mp3" });
+            }
+            if (mode === "html") {
+                return Response.json({ status: "tunnel", url: "https://cdn.example.com/error.html" });
+            }
+            return Response.json({ status: "tunnel", url: "https://cdn.example.com/18nYb2fw7vU.mp3" });
+        }
+        if (str === "https://cdn.example.com/error.html") {
+            return new Response("<html>Blocked</html>", { status: 200, headers: { "content-type": "text/html" } });
+        }
+        if (str === "https://cdn.example.com/18nYb2fw7vU.mp3") {
+            return new Response(Buffer.from("cobalt-mp3-audio"), {
+                status: 200,
+                headers: { "content-type": "audio/mpeg" },
+            });
+        }
+        return new Response("Not Found", { status: 404 });
+    });
+
+    try {
+        const okRes = await openExternalAudioConverterStream("https://www.youtube.com/watch?v=18nYb2fw7vU", { preferOpusDirect: false });
+        assert.ok(okRes?.inputStream);
+        const chunks = [];
+        for await (const c of okRes.inputStream) chunks.push(c);
+        assert.equal(Buffer.concat(chunks).toString("utf8"), "cobalt-mp3-audio");
+
+        mode = "html";
+        const htmlErrors = [];
+        const htmlRes = await openExternalAudioConverterStream("https://www.youtube.com/watch?v=18nYb2fw7vU", { errors: htmlErrors });
+        assert.equal(htmlRes, null);
+        assert.ok(htmlErrors.some((e) => e.includes("text/html")));
+
+        mode = "ssrf";
+        const ssrfErrors = [];
+        const ssrfRes = await openExternalAudioConverterStream("https://www.youtube.com/watch?v=18nYb2fw7vU", { errors: ssrfErrors });
+        assert.equal(ssrfRes, null);
+        assert.ok(ssrfErrors.some((e) => e.includes("Blocked private")));
+    } finally {
+        setConverterFetchForTest(null);
+        resetConverterCacheForTest();
+        if (savedCobaltUrl === undefined) delete process.env.COBALT_API_URL;
+        else process.env.COBALT_API_URL = savedCobaltUrl;
+        if (savedPublicFallback === undefined) delete process.env.COBALT_PUBLIC_FALLBACK;
+        else process.env.COBALT_PUBLIC_FALLBACK = savedPublicFallback;
+        if (savedMp3Api === undefined) delete process.env.YT_MP3_API_URL;
+        else process.env.YT_MP3_API_URL = savedMp3Api;
+    }
+});
+
+test("DirectPlayer strips Official Music Video noise and falls back to Audius when YouTube and SoundCloud fail", async () => {
+    const { deps } = createFakeVoiceDeps();
+    const resolveErrorEvents = [];
+    const trackStartEvents = [];
+
+    deps.openTrackStream = async (track) => {
+        if (track.source === "youtube" || track.realUri?.includes("youtube.com")) {
+            throw new Error("Sign in to confirm you're not a bot");
+        }
+        return {
+            inputStream: Readable.from([Buffer.from("audius-fallback-bytes")]),
+            directUrl: null,
+            alreadySeekedInSource: false,
+            cleanupExtras: null,
+        };
+    };
+
+    const audiusMirror = createDirectTrack(
+        {
+            identifier: "au-900",
+            title: "Ghost",
+            author: "Justin Bieber",
+            duration: 153000,
+            uri: "https://audius.co/justinbieber/ghost",
+            sourceName: "audius",
+        },
+        { id: "u-1" },
+    );
+
+    const searchQueriesSeen = [];
+    const client = createFakeClient({
+        deps,
+        searchTracksImpl: async (q, opts) => {
+            searchQueriesSeen.push(`${opts?.engine}:${q}`);
+            return {
+                playlistName: undefined,
+                type: "SEARCH",
+                tracks: opts?.engine === "audius" ? [audiusMirror] : [],
+            };
+        },
+    });
+
+    client.rainlink.on("trackResolveError", (_p, t, m) => resolveErrorEvents.push({ t, m }));
+    client.rainlink.on("trackStart", (_p, t) => trackStartEvents.push(t));
+
+    const player = await getOrCreateGuildPlayer(client, {
+        guild: client.guilds.cache.get("guild-1"),
+        voiceChannelId: "voice-1",
+        textChannelId: "text-1",
+    });
+
+    const botBlockedYt = createDirectTrack(
+        {
+            identifier: "18nYb2fw7vU",
+            title: "Justin Bieber - Ghost (Official Music Video)",
+            author: "JustinBieberVEVO",
+            duration: 153000,
+            uri: "https://www.youtube.com/watch?v=18nYb2fw7vU",
+            sourceName: "youtube",
+        },
+        { id: "u-1" },
+    );
+    player.queue.add(botBlockedYt);
+
+    const outcome = await startPlayerIfIdle(client, player, {
+        guild: client.guilds.cache.get("guild-1"),
+        userId: "u-1",
+        command: "play",
+        waitForTrackStart: true,
+    });
+
+    assert.equal(outcome.ok, true);
+    assert.equal(resolveErrorEvents.length, 0);
+    assert.equal(trackStartEvents.length, 1);
+    assert.equal(trackStartEvents[0].realUri, "https://audius.co/justinbieber/ghost");
+    assert.equal(trackStartEvents[0].pluginInfo.resolvedVia, "audius");
+    assert.ok(searchQueriesSeen.some((s) => s.startsWith("audius:") && !s.includes("Official Music Video") && !s.includes("VEVO")));
+    await player.destroy();
 });

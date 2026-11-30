@@ -357,6 +357,9 @@ function createMetadataBackedTrack(metadata, requester, driverId = "lavalink/v4/
             { prefix: "ytsearch", label: "youtube", source: "youtube" },
             { prefix: "ytmsearch", label: "youtubeMusic", source: "youtubeMusic" },
             { prefix: "scsearch", label: "soundcloud", source: "soundcloud" },
+            ...(player.node?.isDirect || nodeSupportsSource(player.node, "audius") === true
+                ? [{ prefix: "ausearch", label: "audius", source: "audius" }]
+                : []),
         ];
 
         let bestMatch = null;
@@ -443,6 +446,7 @@ function formatTrackSourceLabel(track) {
         sc: "SoundCloud",
         spotify: "Spotify",
         deezer: "Deezer",
+        audius: "Audius",
         bandcamp: "Bandcamp",
         http: "Direct Audio",
         local: "Direct Audio",
@@ -1170,12 +1174,19 @@ async function smartSearch(client, rawInput, options = {}) {
     pushUnique("youtube");
     pushUnique("youtubeMusic");
     pushUnique("soundcloud");
+    if (activeNode.isDirect) {
+        pushUnique("audius");
+    }
 
-    for (const engine of engineOrder.slice(0, 4)) {
+    for (const engine of engineOrder.slice(0, 5)) {
         if (engine === "soundcloud" && nodeSupportsSource(activeNode, "soundcloud") === false) {
             continue;
         }
-        if ((engine === "spotify" || engine === "deezer") && !activeNode.isDirect && nodeSupportsSource(activeNode, engine) !== true) {
+        if (
+            (engine === "spotify" || engine === "deezer" || engine === "audius" || engine === "bandcamp") &&
+            !activeNode.isDirect &&
+            nodeSupportsSource(activeNode, engine) !== true
+        ) {
             continue;
         }
 

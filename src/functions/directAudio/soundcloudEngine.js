@@ -193,14 +193,21 @@ async function discoverSoundCloudClientId(forceRefresh = false) {
         }
         const html = await pageRes.text();
         const scriptUrls = [];
-        const regex = /<script[^>]+src=["'](https:\/\/a-v2\.sndcdn\.com\/assets\/[^"']+\.js)["']/gi;
+        const seenScripts = new Set();
+        const regex = /<script[^>]+src=["'](https:\/\/[^"']*sndcdn\.com\/[^"']+\.js(?:\?[^"']*)?)["']/gi;
         let match;
         while ((match = regex.exec(html)) !== null) {
-            scriptUrls.push(match[1]);
+            if (!seenScripts.has(match[1])) {
+                seenScripts.add(match[1]);
+                scriptUrls.push(match[1]);
+            }
         }
 
         // App bundle containing client_id is normally near the end of SoundCloud's asset scripts
-        const orderedScripts = scriptUrls.reverse().slice(0, 8);
+        const orderedScripts = scriptUrls.reverse().slice(0, 12);
+        const triedIds = new Set();
+        let bestUnverifiedCandidate = null;
+
         for (const scriptUrl of orderedScripts) {
             try {
                 const jsRes = await fetchFn(scriptUrl, {
@@ -209,15 +216,43 @@ async function discoverSoundCloudClientId(forceRefresh = false) {
                 });
                 if (!jsRes.ok) continue;
                 const jsText = await jsRes.text();
-                const idMatch = /client_id\s*[:=]\s*["']([a-zA-Z0-9]{20,40})["']/.exec(jsText);
-                if (idMatch?.[1]) {
-                    cachedClientId = idMatch[1];
-                    cachedClientIdAt = Date.now();
-                    return cachedClientId;
+                const idMatches = jsText.matchAll(/client_id\s*[:=]\s*["']([a-zA-Z0-9_-]{20,45})["']/g);
+                for (const m of idMatches) {
+                    const candidate = m?.[1];
+                    if (!candidate || triedIds.has(candidate)) continue;
+                    triedIds.add(candidate);
+
+                    try {
+                        const probeRes = await fetchFn(
+                            `https://api-v2.soundcloud.com/search/tracks?q=a&limit=1&client_id=${encodeURIComponent(candidate)}`,
+                            {
+                                headers: SC_WEB_HEADERS,
+                                signal: AbortSignal.timeout(5000),
+                            },
+                        );
+                        if (probeRes.ok) {
+                            cachedClientId = candidate;
+                            cachedClientIdAt = Date.now();
+                            return cachedClientId;
+                        }
+                        if (probeRes.status !== 401 && probeRes.status !== 403 && !bestUnverifiedCandidate) {
+                            bestUnverifiedCandidate = candidate;
+                        }
+                    } catch {
+                        if (!bestUnverifiedCandidate) {
+                            bestUnverifiedCandidate = candidate;
+                        }
+                    }
                 }
             } catch {
                 // Try next asset script
             }
+        }
+
+        if (bestUnverifiedCandidate) {
+            cachedClientId = bestUnverifiedCandidate;
+            cachedClientIdAt = Date.now();
+            return cachedClientId;
         }
 
         throw new Error("Unable to locate SoundCloud client_id from web assets.");
@@ -457,6 +492,19 @@ async function resolveSoundCloudUrl(rawUrl, options = {}) {
         Logger.debug(`[DirectSoundCloud] v2 resolve failed (${targetUrl}): ${err?.message || err}`);
     }
 
+    // Tier 1.5: SoundCloud webpage hydration fallback (no API v2 client_id required for track metadata)
+    try {
+        const hydrated = await extractSoundCloudHydration(targetUrl, getFetch());
+        if (hydrated) {
+            const track = mapScApiTrack(hydrated, requester);
+            if (track) {
+                return { playlistName: undefined, tracks: [track], type: RainlinkSearchResultType.TRACK };
+            }
+        }
+    } catch (err) {
+        Logger.debug(`[DirectSoundCloud] hydration resolve failed (${targetUrl}): ${err?.message || err}`);
+    }
+
     // Tier 2: yt-dlp CLI fallback if installed
     const raw = await runYtDlpJson([
         "--flat-playlist",
@@ -541,20 +589,135 @@ function selectPreferredTranscoding(transcodings, preferOpusDirect = false) {
     return list.sort((a, b) => score(b) - score(a));
 }
 
+async function extractSoundCloudHydration(targetUrl, fetchFn) {
+    if (!targetUrl || !parseSoundCloudUrl(targetUrl)) return null;
+    const safeUrl = assertSafeExternalHttpUrl(targetUrl);
+    const res = await fetchFn(safeUrl, {
+        redirect: "follow",
+        headers: {
+            ...SC_WEB_HEADERS,
+            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+        signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+        throw new Error(`SoundCloud page HTTP ${res.status}`);
+    }
+    const html = await res.text();
+    const match = /window\.__sc_hydration\s*=\s*(\[[\s\S]*?\])\s*;\s*<\/script>/i.exec(html);
+    if (!match?.[1]) return null;
+    const hydration = JSON.parse(match[1]);
+    if (!Array.isArray(hydration)) return null;
+    const soundEntry = hydration.find((item) => item?.hydratable === "sound" && item?.data?.media?.transcodings);
+    return soundEntry?.data || null;
+}
+
+async function resolveSoundCloudTrackMeta(track, targetUrl, trackId, errors) {
+    const fetchFn = getFetch();
+    let resolvedUrl = targetUrl;
+
+    // Resolve on.soundcloud.com short links first if needed
+    const parsedMeta = parseSoundCloudUrl(resolvedUrl);
+    if (parsedMeta?.isShortLink) {
+        try {
+            const headRes = await fetchFn(resolvedUrl, {
+                method: "HEAD",
+                redirect: "follow",
+                headers: SC_WEB_HEADERS,
+                signal: AbortSignal.timeout(5000),
+            });
+            if (headRes.url) {
+                resolvedUrl = assertSafeExternalHttpUrl(headRes.url);
+            }
+        } catch {
+            // Keep original URL
+        }
+    }
+
+    // 1. Try numeric track ID via v2 /tracks/:id
+    if (trackId) {
+        try {
+            const result = await scApiGetJson(
+                (cid) => `https://api-v2.soundcloud.com/tracks/${encodeURIComponent(trackId)}?client_id=${encodeURIComponent(cid)}`,
+            );
+            if (result?.data?.media?.transcodings?.length) {
+                return result;
+            }
+        } catch (err) {
+            errors.push(`sc-api: ${err?.message || err}`);
+        }
+    }
+
+    // 2. Fallback to v2 /resolve?url=...
+    if (resolvedUrl && parseSoundCloudUrl(resolvedUrl)) {
+        try {
+            const result = await scApiGetJson(
+                (cid) => `https://api-v2.soundcloud.com/resolve?url=${encodeURIComponent(resolvedUrl)}&client_id=${encodeURIComponent(cid)}`,
+            );
+            if (result?.data?.media?.transcodings?.length) {
+                return result;
+            }
+        } catch (err) {
+            errors.push(`sc-resolve: ${err?.message || err}`);
+        }
+
+        // 3. Fallback to SoundCloud HTML window.__sc_hydration (bypasses /tracks 404s)
+        try {
+            const hydrated = await extractSoundCloudHydration(resolvedUrl, fetchFn);
+            if (hydrated?.media?.transcodings?.length) {
+                const clientId = await discoverSoundCloudClientId(false);
+                return { data: hydrated, clientId };
+            }
+        } catch (err) {
+            errors.push(`sc-html: ${err?.message || err}`);
+        }
+    }
+
+    // 4. Last-resort SoundCloud search fallback by title/author when cached ID/permalink expired (404)
+    const cleanTitle = String(track?.title || "").trim();
+    const cleanAuthor = String(track?.author || "")
+        .replace(/ - Topic$/i, "")
+        .replace(/^(?:unknown|unknown artist|soundcloud artist)$/i, "")
+        .trim();
+    if (cleanTitle && cleanTitle !== "SoundCloud Track") {
+        const q = [cleanAuthor, cleanTitle].filter(Boolean).join(" ").trim();
+        try {
+            const clientId = await discoverSoundCloudClientId(false);
+            const { data } = await scApiGetJson(
+                (cid) =>
+                    `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(q)}&client_id=${encodeURIComponent(cid)}&limit=8&linked_partitioning=1`,
+            );
+            const items = Array.isArray(data?.collection) ? data.collection : [];
+            const playable =
+                items.find((it) => it?.streamable !== false && it?.policy !== "SNIP" && it?.media?.transcodings?.length) ||
+                items.find((it) => it?.streamable !== false && it?.media?.transcodings?.length);
+            if (playable) {
+                return { data: playable, clientId };
+            }
+        } catch (err) {
+            errors.push(`sc-search: ${err?.message || err}`);
+        }
+    }
+
+    return null;
+}
+
 async function openSoundCloudStream(track, options = {}) {
     const targetUrl = String(track?.realUri || track?.uri || "").trim();
     const trackId = /^\d+$/.test(String(track?.identifier || "")) ? String(track.identifier) : null;
     const preferOpusDirect = Boolean(options.preferOpusDirect);
     const errors = [];
 
-    // Tier 1: Pure Node.js SoundCloud API v2 transcoding stream
+    // Tier 1: Pure Node.js SoundCloud API v2 / Hydration transcoding stream
     try {
         const fetchFn = getFetch();
-        const endpoint = trackId
-            ? (cid) => `https://api-v2.soundcloud.com/tracks/${encodeURIComponent(trackId)}?client_id=${encodeURIComponent(cid)}`
-            : (cid) => `https://api-v2.soundcloud.com/resolve?url=${encodeURIComponent(targetUrl)}&client_id=${encodeURIComponent(cid)}`;
+        const resolved = await resolveSoundCloudTrackMeta(track, targetUrl, trackId, errors);
+        if (!resolved?.data) {
+            throw new Error(errors[0] || "SoundCloud track metadata unavailable.");
+        }
 
-        const { data: meta, clientId } = await scApiGetJson(endpoint);
+        const meta = resolved.data;
+        let activeClientId = resolved.clientId;
         const transcodings = selectPreferredTranscoding(meta?.media?.transcodings, preferOpusDirect);
 
         if (!transcodings.length) {
@@ -564,11 +727,23 @@ async function openSoundCloudStream(track, options = {}) {
         for (const transcoding of transcodings) {
             try {
                 const separator = transcoding.url.includes("?") ? "&" : "?";
-                const mediaReqUrl = assertSafeExternalHttpUrl(`${transcoding.url}${separator}client_id=${encodeURIComponent(clientId)}`);
-                const mediaRes = await fetchFn(mediaReqUrl, {
+                let mediaReqUrl = assertSafeExternalHttpUrl(`${transcoding.url}${separator}client_id=${encodeURIComponent(activeClientId)}`);
+                let mediaRes = await fetchFn(mediaReqUrl, {
                     headers: SC_WEB_HEADERS,
                     signal: AbortSignal.timeout(7000),
                 });
+
+                if ((mediaRes.status === 401 || mediaRes.status === 403 || mediaRes.status === 404) && !process.env.SOUNDCLOUD_CLIENT_ID) {
+                    cachedClientId = null;
+                    cachedClientIdAt = 0;
+                    activeClientId = await discoverSoundCloudClientId(true);
+                    mediaReqUrl = assertSafeExternalHttpUrl(`${transcoding.url}${separator}client_id=${encodeURIComponent(activeClientId)}`);
+                    mediaRes = await fetchFn(mediaReqUrl, {
+                        headers: SC_WEB_HEADERS,
+                        signal: AbortSignal.timeout(7000),
+                    });
+                }
+
                 if (!mediaRes.ok) {
                     throw new Error(`Transcoding lookup HTTP ${mediaRes.status}`);
                 }
@@ -619,7 +794,9 @@ async function openSoundCloudStream(track, options = {}) {
             }
         }
     } catch (err) {
-        errors.push(`sc-api: ${err?.message || err}`);
+        if (!errors.some((e) => e.includes(err?.message || ""))) {
+            errors.push(`sc-api: ${err?.message || err}`);
+        }
     }
 
     // Tier 2: yt-dlp CLI fallback if installed

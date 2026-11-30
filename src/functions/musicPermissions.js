@@ -360,7 +360,7 @@ async function startPlayerIfIdle(client, player, options = {}) {
     );
     const waitForStart = Boolean(options.waitForTrackStart && hasLiveWsNode);
     const timeoutMs = isDirectEngine
-        ? Math.max(22000, Number(options.timeoutMs || 22000))
+        ? Math.max(35000, Number(options.timeoutMs || 35000))
         : Math.max(1500, Number(options.timeoutMs || 9000));
 
     if (!waitForStart) {
@@ -973,8 +973,12 @@ async function findAutoplayRecommendation(client, player) {
         cleanAuthor && cleanTitle ? `${cleanAuthor} ${cleanTitle}` : cleanTitle,
     ].filter(Boolean);
 
+    const autoplayEngines = player?.node?.isDirect
+        ? ["youtubeMusic", "youtube", "soundcloud", "audius"]
+        : ["youtubeMusic", "youtube", "soundcloud"];
+
     for (const q of queries) {
-        for (const engine of ["youtubeMusic", "youtube", "soundcloud"]) {
+        for (const engine of autoplayEngines) {
             const res = await client.rainlink.search(q, { requester, engine }).catch(() => null);
             const candidates = (res?.tracks || []).filter(isUnseen);
             if (candidates.length > 0) {

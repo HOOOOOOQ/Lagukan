@@ -8,9 +8,10 @@ const {
     entersState,
     joinVoiceChannel,
 } = require("@discordjs/voice");
-const { clampVolumeRatio, createPlayableAudioResource, resolveFfmpegBinary, resolveYtDlpBinary } = require("./audioPipeline.js");
+const { clampVolumeRatio, createPlayableAudioResource, resolveFfmpegBinary } = require("./audioPipeline.js");
 const { openTrackStream, resolveUrl, searchTracks } = require("./youtubeEngine.js");
 const { searchSoundCloudTracks } = require("./soundcloudEngine.js");
+const { searchAudiusTracks, searchBandcampTracks } = require("./openMusicProviders.js");
 const {
     scoreReplacementCandidate,
     searchDeezerTracks,
@@ -477,26 +478,51 @@ class DirectPlayer {
         if (!track || track._mirrorFallbackTried || track.source === "http" || track.isStream || track.pluginInfo?.isRadio) {
             return null;
         }
-        const cleanTitle = String(track.title || "").trim();
-        if (!cleanTitle || cleanTitle === "Direct Audio Stream") {
+        const rawTitle = String(track.title || "").trim();
+        if (!rawTitle || rawTitle === "Direct Audio Stream") {
             return null;
         }
         track._mirrorFallbackTried = true;
 
+        const cleanTitle = rawTitle
+            .replace(/\((?:official|lyric|lyrics|audio|video|music video|visualizer|hd|hq|4k|explicit)[^)]*\)/gi, " ")
+            .replace(/\[(?:official|lyric|lyrics|audio|video|music video|visualizer|hd|hq|4k|explicit)[^\]]*\]/gi, " ")
+            .replace(/\s+/g, " ")
+            .trim() || rawTitle;
+
         const cleanAuthor = String(track.author || "")
             .replace(/ - Topic$/i, "")
-            .replace(/^(?:unknown|unknown artist)$/i, "")
+            .replace(/VEVO$/i, "")
+            .replace(/^(?:unknown|unknown artist|direct audio)$/i, "")
             .trim();
-        const searchQuery = [cleanAuthor, cleanTitle].filter(Boolean).join(" - ") || cleanTitle;
+
+        const titleIncludesAuthor =
+            cleanAuthor && cleanTitle.toLowerCase().includes(cleanAuthor.toLowerCase());
+        const primaryQuery =
+            cleanAuthor && !titleIncludesAuthor ? `${cleanAuthor} - ${cleanTitle}` : cleanTitle;
+
         const failedId = String(track.identifier || "");
         const failedUri = String(track.realUri || track.uri || "");
         const failedIsYt = track.source === "youtube" || track.source === "youtubeMusic";
 
         const settled = await Promise.allSettled(
-            ["soundcloud", "youtube"].map((engine) =>
-                this.manager.search(searchQuery, { requester: track.requester, engine, limit: 5 }).catch(() => null),
+            ["soundcloud", "audius", "youtube"].map((engine) =>
+                this.manager.search(primaryQuery, { requester: track.requester, engine, limit: 5 }).catch(() => null),
             ),
         );
+
+        // If full "Artist - Title" returned sparse results on non-YouTube sources, retry with cleaned title alone
+        const nonYtFound = settled.slice(0, 2).some(
+            (r) => r.status === "fulfilled" && Array.isArray(r.value?.tracks) && r.value.tracks.length > 0,
+        );
+        if (!nonYtFound && cleanTitle !== primaryQuery) {
+            const titleOnlySettled = await Promise.allSettled(
+                ["soundcloud", "audius"].map((engine) =>
+                    this.manager.search(cleanTitle, { requester: track.requester, engine, limit: 5 }).catch(() => null),
+                ),
+            );
+            settled.push(...titleOnlySettled);
+        }
 
         const candidates = [];
         const seen = new Set();
@@ -520,17 +546,17 @@ class DirectPlayer {
                     },
                     cand,
                 );
-                if (failedIsYt && cand.source === "soundcloud") {
-                    score += 12;
+                if (failedIsYt && cand.source !== "youtube" && cand.source !== "youtubeMusic") {
+                    score += 18;
                 }
-                if (score >= 15) {
+                if (score >= 10) {
                     candidates.push({ cand, score });
                 }
             }
         }
 
         candidates.sort((a, b) => b.score - a.score);
-        for (const { cand } of candidates.slice(0, 3)) {
+        for (const { cand } of candidates.slice(0, 5)) {
             if (generation !== this._playbackGeneration || this.state === STATE_DESTROYED || this.sudoDestroy) {
                 return null;
             }
@@ -1009,8 +1035,7 @@ class DirectRainlinkManager extends EventEmitter {
         this.nodes = new DirectNodeManager();
         this.voices = new Map();
 
-        const hasYtDlp = Boolean(deps.hasYtDlp ?? resolveYtDlpBinary());
-        const sourceManagers = ["youtube", "youtubemusic", "soundcloud", "spotify", "deezer", "http", ...(hasYtDlp ? ["bandcamp"] : [])];
+        const sourceManagers = ["youtube", "youtubemusic", "soundcloud", "spotify", "deezer", "audius", "bandcamp", "http"];
         const filterCaps = ["equalizer", "timescale", "rotation", "karaoke", "lowpass", "tremolo", "vibrato"];
 
         this.directNode = {
@@ -1157,6 +1182,12 @@ class DirectRainlinkManager extends EventEmitter {
         } else if (/^scsearch:/i.test(finalQuery)) {
             engine = "soundcloud";
             finalQuery = finalQuery.slice("scsearch:".length).trim();
+        } else if (/^ausearch:/i.test(finalQuery)) {
+            engine = "audius";
+            finalQuery = finalQuery.slice("ausearch:".length).trim();
+        } else if (/^bcsearch:/i.test(finalQuery)) {
+            engine = "bandcamp";
+            finalQuery = finalQuery.slice("bcsearch:".length).trim();
         } else if (/^ytmsearch:/i.test(finalQuery)) {
             engine = "youtubeMusic";
             finalQuery = finalQuery.slice("ytmsearch:".length).trim();
@@ -1177,6 +1208,12 @@ class DirectRainlinkManager extends EventEmitter {
         }
         if (effectiveEngine === "soundcloud") {
             return searchSoundCloudTracks(finalQuery, options);
+        }
+        if (effectiveEngine === "audius") {
+            return searchAudiusTracks(finalQuery, options);
+        }
+        if (effectiveEngine === "bandcamp") {
+            return searchBandcampTracks(finalQuery, options);
         }
 
         return searchTracks(finalQuery, { ...options, engine: effectiveEngine });
