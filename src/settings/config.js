@@ -45,7 +45,7 @@ module.exports = {
         resumeTimeout: 60, // Lavalink v4 uses seconds
         retryTimeout: 5000, // 5 seconds
         retryCount: Infinity, // infinity or number
-        defaultSearchEngine: process.env.DEFAULT_SEARCH_ENGINE || "youtubeMusic", // default search engine. Available engines: youtubeMusic, youtube,& soundcloud.
+        defaultSearchEngine: process.env.DEFAULT_SEARCH_ENGINE || (lavalinkEnabled ? "youtubeMusic" : "mixed"), // default search engine. Available engines: mixed, youtubeMusic, youtube, soundcloud.
         searchFallback: {
             enable: true, // enable search fallback, don't change this if you don't know what you're doing
             engine: process.env.SEARCH_FALLBACK_ENGINE || "youtube", // search fallback engine, this is the engine that will be used when the default search engine fails and the search fallback is enabled. Available engines: youtubeMusic, youtube, and soundcloud

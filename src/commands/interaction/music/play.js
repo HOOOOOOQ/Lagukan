@@ -25,6 +25,20 @@ module.exports = {
             type: 5,
             required: false,
         },
+        {
+            name: "source",
+            description: "Music platform to search (defaults to mixed sources)",
+            type: 3,
+            required: false,
+            choices: [
+                { name: "Mixed (YouTube, Spotify, SoundCloud, Deezer)", value: "mixed" },
+                { name: "YouTube", value: "youtube" },
+                { name: "YouTube Music", value: "youtubeMusic" },
+                { name: "SoundCloud", value: "soundcloud" },
+                { name: "Spotify", value: "spotify" },
+                { name: "Deezer", value: "deezer" },
+            ],
+        },
     ],
     permissions: {
         bot: ["Speak", "Connect"],
@@ -60,9 +74,11 @@ module.exports = {
 
         const query = interaction.options.getString("query");
         const directPlay = Boolean(interaction.options.getBoolean("direct"));
+        const preferredEngine = interaction.options.getString("source") || "auto";
 
         const result = await smartSearch(client, query, {
             requester: interaction.user,
+            preferredEngine,
         });
 
         if (!result || !Array.isArray(result.tracks) || result.tracks.length === 0) {

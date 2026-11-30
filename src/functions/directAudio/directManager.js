@@ -10,6 +10,13 @@ const {
 } = require("@discordjs/voice");
 const { clampVolumeRatio, createPlayableAudioResource, resolveFfmpegBinary, resolveYtDlpBinary } = require("./audioPipeline.js");
 const { openTrackStream, resolveUrl, searchTracks } = require("./youtubeEngine.js");
+const { searchSoundCloudTracks } = require("./soundcloudEngine.js");
+const {
+    scoreReplacementCandidate,
+    searchDeezerTracks,
+    searchMixedTracks,
+    searchSpotifyApiTracks,
+} = require("./multiSourceEngine.js");
 const Logger = require("../../utils/logger");
 
 const STATE_CONNECTED = 0;
@@ -466,6 +473,96 @@ class DirectPlayer {
         return this.manager.search(query, options);
     }
 
+    async _openMirrorFallbackStream(track, { seekMs, preferOpusDirect, streamOpener, generation, initialError }) {
+        if (!track || track._mirrorFallbackTried || track.source === "http" || track.isStream || track.pluginInfo?.isRadio) {
+            return null;
+        }
+        const cleanTitle = String(track.title || "").trim();
+        if (!cleanTitle || cleanTitle === "Direct Audio Stream") {
+            return null;
+        }
+        track._mirrorFallbackTried = true;
+
+        const cleanAuthor = String(track.author || "")
+            .replace(/ - Topic$/i, "")
+            .replace(/^(?:unknown|unknown artist)$/i, "")
+            .trim();
+        const searchQuery = [cleanAuthor, cleanTitle].filter(Boolean).join(" - ") || cleanTitle;
+        const failedId = String(track.identifier || "");
+        const failedUri = String(track.realUri || track.uri || "");
+        const failedIsYt = track.source === "youtube" || track.source === "youtubeMusic";
+
+        const settled = await Promise.allSettled(
+            ["soundcloud", "youtube"].map((engine) =>
+                this.manager.search(searchQuery, { requester: track.requester, engine, limit: 5 }).catch(() => null),
+            ),
+        );
+
+        const candidates = [];
+        const seen = new Set();
+        for (const res of settled) {
+            if (res.status !== "fulfilled" || !Array.isArray(res.value?.tracks)) continue;
+            for (const cand of res.value.tracks) {
+                if (!cand) continue;
+                const candId = String(cand.identifier || "");
+                const candUri = String(cand.realUri || cand.uri || "");
+                if ((failedId && candId === failedId) || (failedUri && candUri === failedUri)) continue;
+                const key = `${cand.source}:${candId || candUri}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+
+                let score = scoreReplacementCandidate(
+                    {
+                        title: cleanTitle,
+                        author: cleanAuthor,
+                        duration: track.duration,
+                        isrc: track.isrc,
+                    },
+                    cand,
+                );
+                if (failedIsYt && cand.source === "soundcloud") {
+                    score += 12;
+                }
+                if (score >= 15) {
+                    candidates.push({ cand, score });
+                }
+            }
+        }
+
+        candidates.sort((a, b) => b.score - a.score);
+        for (const { cand } of candidates.slice(0, 3)) {
+            if (generation !== this._playbackGeneration || this.state === STATE_DESTROYED || this.sudoDestroy) {
+                return null;
+            }
+            try {
+                const opened = await streamOpener(cand, {
+                    startTimeMs: seekMs,
+                    preferOpusDirect,
+                });
+                if (generation !== this._playbackGeneration || this.state === STATE_DESTROYED || this.sudoDestroy) {
+                    if (opened?.inputStream && !opened.inputStream.destroyed) opened.inputStream.destroy();
+                    opened?.cleanupExtras?.();
+                    return null;
+                }
+                track.realUri = cand.realUri || cand.uri || track.realUri;
+                if (!track.duration && cand.duration) track.duration = cand.duration;
+                track.pluginInfo = {
+                    ...(track.pluginInfo || {}),
+                    originalSource: track.pluginInfo?.originalSource || track.source,
+                    originalUri: track.pluginInfo?.originalUri || track.uri,
+                    resolvedVia: cand.source || "mirror",
+                    autoFallbackFrom: initialError,
+                };
+                Logger.debug(`[DirectPlayer] Mirror fallback recovered "${cleanTitle}" via ${cand.source}`);
+                return opened;
+            } catch {
+                // Try next mirror candidate
+            }
+        }
+
+        return null;
+    }
+
     async _startPlayback(current, generation, { seekMs = 0, emitTrackStart = true, startPaused = false } = {}) {
         let resolved = current;
         if (typeof current.resolver === "function") {
@@ -502,10 +599,27 @@ class DirectPlayer {
         let opened = null;
         let built = null;
         try {
-            opened = await streamOpener(resolved, {
-                startTimeMs: seekMs,
-                preferOpusDirect: !hasFfmpeg,
-            });
+            try {
+                opened = await streamOpener(resolved, {
+                    startTimeMs: seekMs,
+                    preferOpusDirect: !hasFfmpeg,
+                });
+            } catch (primaryErr) {
+                if (generation !== this._playbackGeneration || this.state === STATE_DESTROYED || this.sudoDestroy || !emitTrackStart) {
+                    throw primaryErr;
+                }
+                const mirrorOpened = await this._openMirrorFallbackStream(resolved, {
+                    seekMs,
+                    preferOpusDirect: !hasFfmpeg,
+                    streamOpener,
+                    generation,
+                    initialError: primaryErr?.message || String(primaryErr),
+                });
+                if (!mirrorOpened) {
+                    throw primaryErr;
+                }
+                opened = mirrorOpened;
+            }
 
             if (generation !== this._playbackGeneration || this.state === STATE_DESTROYED || this.sudoDestroy) {
                 if (opened?.inputStream && !opened.inputStream.destroyed) opened.inputStream.destroy();
@@ -881,7 +995,7 @@ class DirectRainlinkManager extends EventEmitter {
         this.rainlinkOptions = {
             options: {
                 defaultVolume: defaultOpts.defaultVolume || client?.config?.defaultVolume || 100,
-                defaultSearchEngine: defaultOpts.defaultSearchEngine || "youtubeMusic",
+                defaultSearchEngine: defaultOpts.defaultSearchEngine || "mixed",
                 searchFallback: defaultOpts.searchFallback || { enable: true, engine: "youtube" },
                 retryCount: 1,
                 retryTimeout: 5000,
@@ -896,7 +1010,7 @@ class DirectRainlinkManager extends EventEmitter {
         this.voices = new Map();
 
         const hasYtDlp = Boolean(deps.hasYtDlp ?? resolveYtDlpBinary());
-        const sourceManagers = ["youtube", "youtubemusic", "http", ...(hasYtDlp ? ["soundcloud", "bandcamp"] : [])];
+        const sourceManagers = ["youtube", "youtubemusic", "soundcloud", "spotify", "deezer", "http", ...(hasYtDlp ? ["bandcamp"] : [])];
         const filterCaps = ["equalizer", "timescale", "rotation", "karaoke", "lowpass", "tremolo", "vibrato"];
 
         this.directNode = {
@@ -1025,8 +1139,47 @@ class DirectRainlinkManager extends EventEmitter {
             return urlResolver(cleaned, options);
         }
 
-        const searcher = this._deps?.searchTracks || searchTracks;
-        return searcher(raw, options);
+        if (typeof this._deps?.searchTracks === "function") {
+            return this._deps.searchTracks(raw, options);
+        }
+
+        let engine = String(options.engine || "").trim();
+        let finalQuery = cleaned;
+        if (/^mixed:/i.test(finalQuery)) {
+            engine = "mixed";
+            finalQuery = finalQuery.slice("mixed:".length).trim();
+        } else if (/^spsearch:/i.test(finalQuery)) {
+            engine = "spotify";
+            finalQuery = finalQuery.slice("spsearch:".length).trim();
+        } else if (/^dzsearch:/i.test(finalQuery)) {
+            engine = "deezer";
+            finalQuery = finalQuery.slice("dzsearch:".length).trim();
+        } else if (/^scsearch:/i.test(finalQuery)) {
+            engine = "soundcloud";
+            finalQuery = finalQuery.slice("scsearch:".length).trim();
+        } else if (/^ytmsearch:/i.test(finalQuery)) {
+            engine = "youtubeMusic";
+            finalQuery = finalQuery.slice("ytmsearch:".length).trim();
+        } else if (/^ytsearch:/i.test(finalQuery)) {
+            engine = "youtube";
+            finalQuery = finalQuery.slice("ytsearch:".length).trim();
+        }
+
+        const effectiveEngine = engine || this.rainlinkOptions?.options?.defaultSearchEngine || "mixed";
+        if (effectiveEngine === "mixed") {
+            return searchMixedTracks(finalQuery, options);
+        }
+        if (effectiveEngine === "deezer") {
+            return searchDeezerTracks(finalQuery, options);
+        }
+        if (effectiveEngine === "spotify") {
+            return searchSpotifyApiTracks(finalQuery, options);
+        }
+        if (effectiveEngine === "soundcloud") {
+            return searchSoundCloudTracks(finalQuery, options);
+        }
+
+        return searchTracks(finalQuery, { ...options, engine: effectiveEngine });
     }
 
     async destroyAll() {

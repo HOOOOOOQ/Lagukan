@@ -15,13 +15,29 @@ const {
 const {
     createDirectTrack,
     encodeDirectToken,
+    ensureYoutubeJsEvaluator,
     parseYoutubeUrl,
 } = require("../src/functions/directAudio/youtubeEngine.js");
+const {
+    discoverSoundCloudClientId,
+    openSoundCloudStream,
+    resolveSoundCloudUrl,
+    searchSoundCloudTracks,
+    _resetClientIdCacheForTest,
+    _setFetchImplForTest: setScFetchForTest,
+} = require("../src/functions/directAudio/soundcloudEngine.js");
+const {
+    interleaveMixedTracks,
+    searchMixedTracks,
+    _setFetchImplForTest: setMultiFetchForTest,
+} = require("../src/functions/directAudio/multiSourceEngine.js");
 const {
     DirectRainlinkManager,
     STATE_CONNECTED,
     STATE_DESTROYED,
 } = require("../src/functions/directAudio/directManager.js");
+const { Platform } = require("youtubei.js");
+const trackResolveErrorHandler = require("../src/events/rainlink/player/trackResolveError.js");
 const { fetchNodeCapabilities, getAnyConnectedNode, nodeSupportsFilter, nodeSupportsSource } = require("../src/functions/nodeHealthManager.js");
 const { getOrCreateGuildPlayer, startPlayerIfIdle } = require("../src/functions/musicPermissions.js");
 const { createMetadataBackedTrack, smartSearch, validateDirectAudioUrl } = require("../src/functions/musicSourceResolver.js");
@@ -194,6 +210,7 @@ test("config defaults to Direct non-Lavalink mode and toggles to Lavalink mode w
     const savedLavalinkEnabled = process.env.LAVALINK_ENABLED;
     const savedAudioEngine = process.env.AUDIO_ENGINE;
     const savedHost = process.env.LAVALINK_HOST;
+    const savedSearchEngine = process.env.DEFAULT_SEARCH_ENGINE;
 
     const loadFreshConfig = () => {
         delete require.cache[configPath];
@@ -203,16 +220,19 @@ test("config defaults to Direct non-Lavalink mode and toggles to Lavalink mode w
     try {
         delete process.env.LAVALINK_ENABLED;
         delete process.env.AUDIO_ENGINE;
+        delete process.env.DEFAULT_SEARCH_ENGINE;
         process.env.LAVALINK_HOST = "localhost";
         const defCfg = loadFreshConfig();
         assert.equal(defCfg.lavalinkEnabled, false);
         assert.equal(defCfg.audioEngine, "direct");
+        assert.equal(defCfg.rainlinkOptions.defaultSearchEngine, "mixed");
 
         process.env.LAVALINK_ENABLED = "true";
         delete process.env.AUDIO_ENGINE;
         const lavaCfg = loadFreshConfig();
         assert.equal(lavaCfg.lavalinkEnabled, true);
         assert.equal(lavaCfg.audioEngine, "lavalink");
+        assert.equal(lavaCfg.rainlinkOptions.defaultSearchEngine, "youtubeMusic");
 
         process.env.LAVALINK_ENABLED = "false";
         process.env.AUDIO_ENGINE = "lavalink";
@@ -224,6 +244,7 @@ test("config defaults to Direct non-Lavalink mode and toggles to Lavalink mode w
         const overrideDirectCfg = loadFreshConfig();
         assert.equal(overrideDirectCfg.lavalinkEnabled, false);
         assert.equal(overrideDirectCfg.audioEngine, "direct");
+        assert.equal(overrideDirectCfg.rainlinkOptions.defaultSearchEngine, "mixed");
     } finally {
         if (savedLavalinkEnabled === undefined) delete process.env.LAVALINK_ENABLED;
         else process.env.LAVALINK_ENABLED = savedLavalinkEnabled;
@@ -231,6 +252,8 @@ test("config defaults to Direct non-Lavalink mode and toggles to Lavalink mode w
         else process.env.AUDIO_ENGINE = savedAudioEngine;
         if (savedHost === undefined) delete process.env.LAVALINK_HOST;
         else process.env.LAVALINK_HOST = savedHost;
+        if (savedSearchEngine === undefined) delete process.env.DEFAULT_SEARCH_ENGINE;
+        else process.env.DEFAULT_SEARCH_ENGINE = savedSearchEngine;
         delete require.cache[configPath];
     }
 });
@@ -526,7 +549,10 @@ test("DirectPlayer handles stream open failures via trackResolveError without st
     deps.openTrackStream = async () => {
         throw new Error("Video unavailable in this region");
     };
-    const client = createFakeClient({ deps });
+    const client = createFakeClient({
+        deps,
+        searchTracksImpl: async () => ({ playlistName: undefined, type: "SEARCH", tracks: [] }),
+    });
 
     const player = await getOrCreateGuildPlayer(client, {
         guild: client.guilds.cache.get("guild-1"),
@@ -644,4 +670,340 @@ test("Rainlink class remains selectable when LAVALINK_ENABLED=true", () => {
     assert.ok(rl instanceof Rainlink);
     assert.equal(rl.rainlinkOptions.nodes.length, 1);
     assert.equal(rl.rainlinkOptions.nodes[0].name, "TestNode");
+});
+
+test("youtubeEngine registers Platform.shim.eval to evaluate YouTube player scripts safely in VM", async () => {
+    ensureYoutubeJsEvaluator();
+    assert.equal(typeof Platform.shim.eval, "function");
+
+    const evaluated = await Platform.shim.eval(
+        {
+            output: `
+                function run(n, sig) {
+                    return { n: n + "_deciphered", sig: sig.split("").reverse().join("") };
+                }
+                return run("abc123", "xyz");
+            `,
+        },
+        {},
+    );
+    assert.deepEqual(evaluated, { n: "abc123_deciphered", sig: "zyx" });
+});
+
+test("soundcloudEngine discovers client_id, searches full tracks before previews, resolves playlists, and opens streams", async () => {
+    _resetClientIdCacheForTest();
+    let activeClientId = "ScClientIdFirst1234567890123456";
+
+    setScFetchForTest(async (url) => {
+        const str = String(url);
+        if (str === "https://soundcloud.com/") {
+            return new Response(
+                `<script crossorigin src="https://a-v2.sndcdn.com/assets/vendor-111.js"></script><script crossorigin src="https://a-v2.sndcdn.com/assets/app-222.js"></script>`,
+                { status: 200 },
+            );
+        }
+        if (str.includes("app-222.js")) {
+            return new Response(`var cfg={client_id:"${activeClientId}"};`, { status: 200 });
+        }
+        if (str.includes("/search/tracks")) {
+            return Response.json({
+                collection: [
+                    {
+                        id: 101,
+                        title: "Hope (Preview)",
+                        duration: 30000,
+                        full_duration: 210000,
+                        policy: "SNIP",
+                        permalink_url: "https://soundcloud.com/nf/hope-snip",
+                        user: { username: "NF" },
+                        media: { transcodings: [{ url: "https://api-v2.soundcloud.com/media/101/prog", format: { protocol: "progressive" } }] },
+                    },
+                    {
+                        id: 102,
+                        title: "Hope",
+                        duration: 210000,
+                        full_duration: 210000,
+                        policy: "ALLOW",
+                        permalink_url: "https://soundcloud.com/nf/hope",
+                        user: { username: "NF" },
+                        media: { transcodings: [{ url: "https://api-v2.soundcloud.com/media/102/prog", format: { protocol: "progressive" } }] },
+                    },
+                ],
+            });
+        }
+        if (str.includes("/resolve?")) {
+            return Response.json({
+                kind: "playlist",
+                title: "NF Mix",
+                tracks: [
+                    { id: 102, title: "Hope", duration: 210000, permalink_url: "https://soundcloud.com/nf/hope", user: { username: "NF" }, media: { transcodings: [{ url: "https://api-v2.soundcloud.com/media/102/prog", format: { protocol: "progressive" } }] } },
+                    { id: 103 },
+                ],
+            });
+        }
+        if (str.includes("/tracks?ids=103")) {
+            return Response.json([
+                {
+                    id: 103,
+                    title: "The Search",
+                    duration: 248000,
+                    permalink_url: "https://soundcloud.com/nf/the-search",
+                    user: { username: "NF" },
+                    media: { transcodings: [{ url: "https://api-v2.soundcloud.com/media/103/prog", format: { protocol: "progressive" } }] },
+                },
+            ]);
+        }
+        if (str.includes("/tracks/102?")) {
+            return Response.json({
+                id: 102,
+                media: {
+                    transcodings: [
+                        { url: "https://api-v2.soundcloud.com/media/102/prog", format: { protocol: "progressive", mime_type: "audio/mpeg" } },
+                    ],
+                },
+            });
+        }
+        if (str.includes("/media/102/prog")) {
+            return Response.json({ url: "https://cf-media.sndcdn.com/sample-track.mp3" });
+        }
+        if (str.includes("cf-media.sndcdn.com/sample-track.mp3")) {
+            return new Response(Buffer.from("mp3-bytes-ok"), { status: 200 });
+        }
+        return new Response("Not Found", { status: 404 });
+    });
+
+    try {
+        const cid = await discoverSoundCloudClientId();
+        assert.equal(cid, activeClientId);
+
+        const searchRes = await searchSoundCloudTracks("Hope", { requester: { id: "u-1" } });
+        assert.equal(searchRes.tracks.length, 2);
+        assert.equal(searchRes.tracks[0].identifier, "102");
+        assert.equal(searchRes.tracks[0].source, "soundcloud");
+
+        const playlistRes = await resolveSoundCloudUrl("https://soundcloud.com/nf/sets/mix", { requester: { id: "u-1" } });
+        assert.equal(playlistRes.type, "PLAYLIST");
+        assert.equal(playlistRes.tracks.length, 2);
+        assert.equal(playlistRes.tracks[1].title, "The Search");
+
+        const streamRes = await openSoundCloudStream(searchRes.tracks[0]);
+        assert.ok(streamRes.inputStream);
+        const chunks = [];
+        for await (const c of streamRes.inputStream) chunks.push(c);
+        assert.equal(Buffer.concat(chunks).toString("utf8"), "mp3-bytes-ok");
+    } finally {
+        setScFetchForTest(null);
+        _resetClientIdCacheForTest();
+    }
+});
+
+test("multiSourceEngine interleaves Spotify, YouTube, SoundCloud, YouTube Music, and Deezer while deduplicating YouTube IDs", async () => {
+    const spTrack = createDirectTrack({ identifier: "sp1", title: "Hope", author: "NF", uri: "https://open.spotify.com/track/sp1", sourceName: "spotify" });
+    const ytTrack = createDirectTrack({ identifier: "yt1", title: "Hope - Official", author: "NF", uri: "https://youtube.com/watch?v=yt1", sourceName: "youtube" });
+    const ytmDup = createDirectTrack({ identifier: "yt1", title: "Hope", author: "NF", uri: "https://music.youtube.com/watch?v=yt1", sourceName: "youtubeMusic" });
+    const ytmUnique = createDirectTrack({ identifier: "ytm2", title: "Hope (Instrumental)", author: "NF", uri: "https://music.youtube.com/watch?v=ytm2", sourceName: "youtubeMusic" });
+    const scTrack = createDirectTrack({ identifier: "sc1", title: "Hope", author: "NF", uri: "https://soundcloud.com/nf/hope", sourceName: "soundcloud" });
+    const dzTrack = createDirectTrack({ identifier: "dz1", title: "Hope", author: "NF", uri: "https://www.deezer.com/track/1", sourceName: "deezer" });
+
+    const mixed = await searchMixedTracks("Hope", {
+        limit: 10,
+        spotifyImpl: async () => ({ tracks: [spTrack] }),
+        deezerImpl: async () => ({ tracks: [dzTrack] }),
+        searchImpl: async (_q, opts) => {
+            if (opts.engine === "youtube") return { tracks: [ytTrack] };
+            if (opts.engine === "youtubeMusic") return { tracks: [ytmDup, ytmUnique] };
+            if (opts.engine === "soundcloud") return { tracks: [scTrack] };
+            return { tracks: [] };
+        },
+    });
+
+    assert.equal(mixed.tracks.length, 5);
+    assert.deepEqual(
+        mixed.tracks.map((t) => `${t.source}:${t.identifier}`),
+        ["spotify:sp1", "youtube:yt1", "soundcloud:sc1", "youtubeMusic:ytm2", "deezer:dz1"],
+    );
+
+    const interleaved = interleaveMixedTracks([[ytTrack], [scTrack]], 4);
+    assert.equal(interleaved.length, 2);
+});
+
+test("DirectPlayer automatically falls back to playable SoundCloud mirror when primary YouTube Music stream fails", async () => {
+    const { deps } = createFakeVoiceDeps();
+    const resolveErrorEvents = [];
+    const trackStartEvents = [];
+
+    deps.openTrackStream = async (track) => {
+        if (track.realUri?.includes("music.youtube.com")) {
+            throw new Error("Could not prepare player b485e332 | Video is login required");
+        }
+        return {
+            inputStream: Readable.from([Buffer.from("soundcloud-mirror-bytes")]),
+            directUrl: null,
+            alreadySeekedInSource: false,
+            cleanupExtras: () => {},
+        };
+    };
+
+    const scMirror = createDirectTrack(
+        {
+            identifier: "sc-hope-999",
+            title: "Hope",
+            author: "NF",
+            duration: 210000,
+            uri: "https://soundcloud.com/nf/hope",
+            sourceName: "soundcloud",
+        },
+        { id: "u-1" },
+    );
+
+    const client = createFakeClient({
+        deps,
+        searchTracksImpl: async (_q, opts) => ({
+            playlistName: undefined,
+            type: "SEARCH",
+            tracks: opts?.engine === "soundcloud" ? [scMirror] : [],
+        }),
+    });
+
+    client.rainlink.on("trackResolveError", (_p, t, m) => resolveErrorEvents.push({ t, m }));
+    client.rainlink.on("trackStart", (_p, t) => trackStartEvents.push(t));
+
+    const player = await getOrCreateGuildPlayer(client, {
+        guild: client.guilds.cache.get("guild-1"),
+        voiceChannelId: "voice-1",
+        textChannelId: "text-1",
+    });
+
+    const failingYtm = createDirectTrack(
+        {
+            identifier: "KyAcMpQUY5s",
+            title: "Hope",
+            author: "NF",
+            duration: 210000,
+            uri: "https://music.youtube.com/watch?v=KyAcMpQUY5s",
+            sourceName: "youtubeMusic",
+        },
+        { id: "u-1" },
+    );
+    player.queue.add(failingYtm);
+
+    const outcome = await startPlayerIfIdle(client, player, {
+        guild: client.guilds.cache.get("guild-1"),
+        userId: "u-1",
+        command: "play",
+        waitForTrackStart: true,
+    });
+
+    assert.equal(outcome.ok, true);
+    assert.equal(resolveErrorEvents.length, 0);
+    assert.equal(trackStartEvents.length, 1);
+    assert.equal(trackStartEvents[0].realUri, "https://soundcloud.com/nf/hope");
+    assert.equal(trackStartEvents[0].pluginInfo.resolvedVia, "soundcloud");
+    await player.destroy();
+});
+
+test("trackResolveError snapshots _awaitingInitialTrackStart synchronously to prevent duplicate channel embeds", async () => {
+    const sentMessages = [];
+    const fakeClient = {
+        user: { id: "bot-1" },
+        config: { embedColor: "5865F2" },
+        guilds: { cache: new Map([["guild-1", { id: "guild-1", name: "Test Guild" }]]) },
+        channels: {
+            cache: new Map([
+                [
+                    "text-1",
+                    {
+                        send: async (payload) => {
+                            sentMessages.push(payload);
+                        },
+                    },
+                ],
+            ]),
+        },
+    };
+    const fakePlayer = {
+        guildId: "guild-1",
+        textId: "text-1",
+        state: 0,
+        sudoDestroy: false,
+        playing: false,
+        _awaitingInitialTrackStart: true,
+        queue: { size: 0, isEmpty: true, clear: () => {} },
+        node: { options: { name: "DirectVoice" } },
+        stop: async () => {},
+    };
+
+    const handlerPromise = trackResolveErrorHandler(fakeClient, fakePlayer, { title: "Hope", requester: { id: "u-1" } }, "Stream failed");
+    // Simulate startPlayerIfIdle's synchronous cleanup resetting _awaitingInitialTrackStart before awaits resolve
+    fakePlayer._awaitingInitialTrackStart = false;
+    await handlerPromise;
+
+    assert.equal(sentMessages.length, 0);
+});
+
+test("DirectRainlinkManager.search honors explicit search prefixes even when defaultSearchEngine is mixed", async () => {
+    const { deps } = createFakeVoiceDeps();
+    const fakeClient = {
+        user: { id: "bot-1" },
+        ws: { shards: new Map() },
+        guilds: { cache: new Map() },
+        once: () => {},
+    };
+    const manager = new DirectRainlinkManager(
+        fakeClient,
+        { options: { defaultSearchEngine: "mixed" } },
+        deps,
+    );
+
+    const requestedUrls = [];
+    _resetClientIdCacheForTest();
+    setScFetchForTest(async (url) => {
+        const str = String(url);
+        requestedUrls.push(str);
+        if (str === "https://soundcloud.com/" || str === "https://soundcloud.com") {
+            return new Response('<script src="https://a-v2.sndcdn.com/assets/test.js"></script>', { status: 200 });
+        }
+        if (str.includes("a-v2.sndcdn.com/assets/test.js")) {
+            return new Response('client_id:"1234567890abcdef1234567890abcdef"', { status: 200 });
+        }
+        if (str.includes("api-v2.soundcloud.com/search/tracks")) {
+            return new Response(
+                JSON.stringify({
+                    collection: [
+                        {
+                            id: 777,
+                            title: "Hope",
+                            permalink_url: "https://soundcloud.com/nf/hope",
+                            duration: 210000,
+                            user: { username: "NF" },
+                            media: {
+                                transcodings: [
+                                    {
+                                        preset: "mp3_1_0",
+                                        snipped: false,
+                                        format: { protocol: "progressive" },
+                                        url: "https://api-v2.soundcloud.com/media/sc-777",
+                                    },
+                                ],
+                            },
+                        },
+                    ],
+                }),
+                { status: 200 },
+            );
+        }
+        return new Response("Not found", { status: 404 });
+    });
+
+    try {
+        const res = await manager.search("directSearch=scsearch:Hope", { requester: { id: "u-1" } });
+        assert.equal(res.tracks.length, 1);
+        assert.equal(res.tracks[0].source, "soundcloud");
+        assert.equal(res.tracks[0].title, "Hope");
+        assert.ok(requestedUrls.some((u) => u.includes("api-v2.soundcloud.com/search/tracks?q=Hope")));
+    } finally {
+        setScFetchForTest(null);
+        _resetClientIdCacheForTest();
+        await manager.destroyAll();
+    }
 });
