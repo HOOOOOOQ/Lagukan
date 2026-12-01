@@ -10,7 +10,9 @@ lerna-debug.log*
 # Diagnostic reports (https://nodejs.org/api/report.html)
 report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 
-# Runtime data
+# Runtime data (auto-downloaded yt-dlp binary + exported cookies)
+bin/
+data/
 pids
 *.pid
 *.seed

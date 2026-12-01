@@ -7,6 +7,14 @@ const { Innertube, Platform, Constants, Log } = require("youtubei.js");
 const yts = require("yt-search");
 const { resolveYtDlpBinary, waitForReadableFirstBytes } = require("./audioPipeline.js");
 const {
+    ensureYtDlpBinary,
+    openYtDlpAudioStream,
+    searchYtDlp,
+    getYtDlpInfo,
+    resolveYtDlpPath: resolveYtDlpPathForMetadata,
+    describeYtDlpFailure,
+} = require("./ytdlpEngine.js");
+const {
     parseSoundCloudUrl,
     searchSoundCloudTracks,
     resolveSoundCloudUrl,
@@ -578,6 +586,31 @@ function mapYtSearchItemToTrack(item, sourceName, requester) {
     );
 }
 
+function mapYtDlpEntryToTrack(entry, sourceName, requester) {
+    if (!entry) return null;
+    const id = entry.id || parseVideoId(String(entry.webpage_url || entry.url || "")) || null;
+    const title = entry.title || entry.fulltitle;
+    if (!id || !title) return null;
+    if (/^\[(Deleted|Private) video\]$/i.test(String(title).trim())) return null;
+
+    const durationSec = Number(entry.duration || 0);
+    const isLive = Boolean(entry.is_live || entry.live_status === "is_live");
+
+    return createDirectTrack(
+        {
+            identifier: String(id),
+            title: String(title),
+            author: entry.uploader || entry.channel || entry.artist || "Unknown",
+            duration: isLive ? 0 : Math.max(0, Math.round(durationSec * 1000)),
+            isStream: isLive,
+            uri: entry.webpage_url || entry.original_url || `https://www.youtube.com/watch?v=${id}`,
+            artworkUrl: entry.thumbnail || pickBestThumbnail(entry.thumbnails, String(id)),
+            sourceName,
+        },
+        requester,
+    );
+}
+
 function runYtDlpJson(args, timeoutMs = 15000) {
     const ytdlpCmd = resolveYtDlpBinary();
     if (!ytdlpCmd) return Promise.resolve(null);
@@ -667,7 +700,23 @@ async function searchTracks(rawQuery, options = {}) {
 
     const ytdl = getYtdlClient();
 
-    // Tier 1: @distube/ytdl-core discovery
+    // Tier 2: yt-dlp CLI search (the extractor used by most working non-Lavalink bots)
+    try {
+        const ytdlpSearch = await searchYtDlp(cleanQuery, { limit, timeoutMs: 15000 });
+        const tracks = (ytdlpSearch.entries || [])
+            .map((entry) => mapYtDlpEntryToTrack(entry, sourceLabel, requester))
+            .filter(Boolean);
+        if (tracks.length > 0) {
+            return { playlistName: undefined, tracks, type: RainlinkSearchResultType.SEARCH };
+        }
+        if (ytdlpSearch.error) {
+            Logger.debug(`[DirectYouTube] yt-dlp search failed: ${ytdlpSearch.error.message}`);
+        }
+    } catch (err) {
+        Logger.debug(`[DirectYouTube] yt-dlp search failed: ${err?.message || err}`);
+    }
+
+    // Tier 3: @distube/ytdl-core discovery
     try {
         const results = await ytdl.search(cleanQuery, {
             type: sourceLabel === "youtubeMusic" ? SearchType.Song : SearchType.Video,
@@ -681,7 +730,7 @@ async function searchTracks(rawQuery, options = {}) {
         Logger.debug(`[DirectYouTube] ytdl.search (${sourceLabel}) failed: ${err?.message || err}`);
     }
 
-    // Tier 2: youtubei.js InnerTube
+    // Tier 4: youtubei.js InnerTube
     try {
         const yt = await getInnertubeClient();
         if (sourceLabel === "youtubeMusic" && yt?.music?.search) {
@@ -702,7 +751,7 @@ async function searchTracks(rawQuery, options = {}) {
         Logger.debug(`[DirectYouTube] youtubei.js search failed: ${err?.message || err}`);
     }
 
-    // Tier 3: yt-search fallback
+    // Tier 5: yt-search fallback
     try {
         const ytsRes = await yts(cleanQuery);
         const tracks = (ytsRes?.videos || [])
@@ -714,40 +763,6 @@ async function searchTracks(rawQuery, options = {}) {
         }
     } catch (err) {
         Logger.debug(`[DirectYouTube] yt-search failed: ${err?.message || err}`);
-    }
-
-    // Tier 4: yt-dlp CLI fallback if available
-    const ytdlpRaw = await runYtDlpJson(["--flat-playlist", "--dump-json", "--no-warnings", `ytsearch${limit}:${cleanQuery}`]);
-    if (ytdlpRaw) {
-        const tracks = ytdlpRaw
-            .split(/\r?\n/)
-            .filter(Boolean)
-            .map((line) => {
-                try {
-                    const obj = JSON.parse(line);
-                    const id = obj.id;
-                    if (!id || !obj.title) return null;
-                    return createDirectTrack(
-                        {
-                            identifier: id,
-                            title: obj.title,
-                            author: obj.uploader || obj.channel || "Unknown",
-                            duration: Math.max(0, Math.round(Number(obj.duration || 0) * 1000)),
-                            isStream: Boolean(obj.is_live),
-                            uri: obj.webpage_url || `https://www.youtube.com/watch?v=${id}`,
-                            artworkUrl: obj.thumbnail || pickBestThumbnail(obj.thumbnails, id),
-                            sourceName: sourceLabel,
-                        },
-                        requester,
-                    );
-                } catch {
-                    return null;
-                }
-            })
-            .filter(Boolean);
-        if (tracks.length > 0) {
-            return { playlistName: undefined, tracks, type: RainlinkSearchResultType.SEARCH };
-        }
     }
 
     return { playlistName: undefined, tracks: [], type: RainlinkSearchResultType.SEARCH };
@@ -785,7 +800,36 @@ async function resolveYoutubeVideo(videoId, sourceLabel, requester) {
         Logger.debug(`[DirectYouTube] ytdl.getInfo(${videoId}) failed: ${err?.message || err}`);
     }
 
-    // Tier 2: youtubei.js across resilient clients
+    // Tier 2: yt-dlp metadata (still works when InnerTube/ytdl-core player data is blocked)
+    if (resolveYtDlpPathForMetadata()) {
+        try {
+            const info = await getYtDlpInfo(`https://www.youtube.com/watch?v=${videoId}`, { timeoutMs: 12000 });
+            if (info?.title) {
+                const isLive = Boolean(info.is_live || info.live_status === "is_live");
+                const track = createDirectTrack(
+                    {
+                        identifier: String(info.id || videoId),
+                        title: String(info.title),
+                        author: info.uploader || info.channel || info.artist || "Unknown",
+                        duration: isLive ? 0 : Math.max(0, Math.round(Number(info.duration || 0) * 1000)),
+                        isStream: isLive,
+                        uri:
+                            sourceLabel === "youtubeMusic"
+                                ? `https://music.youtube.com/watch?v=${videoId}`
+                                : `https://www.youtube.com/watch?v=${videoId}`,
+                        artworkUrl: info.thumbnail || pickBestThumbnail(info.thumbnails, videoId),
+                        sourceName: sourceLabel,
+                    },
+                    requester,
+                );
+                return { playlistName: undefined, tracks: [track], type: RainlinkSearchResultType.TRACK };
+            }
+        } catch (err) {
+            Logger.debug(`[DirectYouTube] yt-dlp metadata (${videoId}) failed: ${err?.message || err}`);
+        }
+    }
+
+    // Tier 3: youtubei.js across resilient clients
     try {
         const yt = await getInnertubeClient();
         for (const client of ["ANDROID_VR", "IOS", "VISIONOS", "WEB"]) {
@@ -820,7 +864,7 @@ async function resolveYoutubeVideo(videoId, sourceLabel, requester) {
         Logger.debug(`[DirectYouTube] youtubei.js getBasicInfo(${videoId}) failed: ${err?.message || err}`);
     }
 
-    // Tier 3: yt-search
+    // Tier 4: yt-search
     try {
         const vid = await yts({ videoId });
         if (vid?.title) {
@@ -831,7 +875,7 @@ async function resolveYoutubeVideo(videoId, sourceLabel, requester) {
         Logger.debug(`[DirectYouTube] yt-search({videoId:${videoId}}) failed: ${err?.message || err}`);
     }
 
-    // Tier 4: YouTube oEmbed metadata
+    // Tier 5: YouTube oEmbed metadata
     try {
         const res = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`, {
             signal: AbortSignal.timeout(5000),
@@ -1831,6 +1875,7 @@ async function openTrackStream(track, options = {}) {
     const errors = [];
     const budgetMs = Math.max(8000, Number(options.streamBudgetMs || 22000));
     const deadline = Date.now() + budgetMs;
+    const canonicalWatchUrl = `https://www.youtube.com/watch?v=${videoId}`;
     const criteriaList = preferOpusDirect
         ? [
               { hasAudio: true, hasVideo: false, container: "webm", audioCodec: "opus", isLive: false },
@@ -1860,8 +1905,34 @@ async function openTrackStream(track, options = {}) {
         };
     };
 
-    // Tier 1A: @distube/ytdl-core VisionOS (skip immediately if VPS IP is already known bot-flagged)
+    // Tier 0: yt-dlp — the reference extractor used by most working non-Lavalink bots.
+    // It rotates YouTube player clients, honours cookies / PO tokens (the only reliable cure for
+    // "Sign in to confirm you're not a bot" on datacenter IPs) and covers every other site too.
     let sawBotCheck = isYoutubeBotFlagged();
+    let ytDlpBotBlocked = false;
+    const ytdlpPath = await ensureYtDlpBinary({ allowDownload: false }).catch(() => null);
+    if (ytdlpPath && Date.now() + 2500 < deadline) {
+        try {
+            const opened = await openYtDlpAudioStream(canonicalWatchUrl, {
+                startTimeMs,
+                preferOpusDirect,
+                deadline: Math.min(deadline, Date.now() + Math.max(6000, Math.floor(budgetMs * 0.6))),
+            });
+            Logger.debug(`[DirectYouTube] stream resolved via yt-dlp (${videoId})`);
+            return opened;
+        } catch (err) {
+            const msg = err?.message || String(err);
+            if (err?.code === "BOT_CHECK" || /not a bot|login_required|sign in/i.test(msg)) {
+                sawBotCheck = true;
+                ytDlpBotBlocked = true;
+                markYoutubeBotFlagged();
+            }
+            errors.push(`yt-dlp: ${msg}`);
+            Logger.debug(`[DirectYouTube] Tier 0 yt-dlp stream failed (${videoId}): ${msg}`);
+        }
+    }
+
+    // Tier 1A: @distube/ytdl-core VisionOS (skip immediately when the IP is already known bot-flagged)
     if (!sawBotCheck) {
         try {
             return await tryYtdlInstance(getStreamYtdlClient(), "ytdl-core", false);
@@ -1909,8 +1980,15 @@ async function openTrackStream(track, options = {}) {
     if (Date.now() + 2000 < deadline) {
         try {
             const remaining = deadline - Date.now();
-            // Always reserve at least 5s for Tier 3/4 proxy & Cobalt fallback when budget allows
-            const ytJsCap = remaining > 7500 ? Math.min(9500, remaining - 5000) : remaining;
+            // Always reserve at least 5s for Tier 3/4 proxy & Cobalt fallback when budget allows.
+            // When yt-dlp already hit a hard bot check on this IP, keep this tier short so the
+            // converter / mirror fallback gets a chance instead of burning the whole budget.
+            const ytJsCap =
+                ytDlpBotBlocked && !process.env.YOUTUBE_COOKIE
+                    ? Math.min(4500, remaining)
+                    : remaining > 7500
+                      ? Math.min(9500, remaining - 5000)
+                      : remaining;
             const ytJsDeadline = Date.now() + ytJsCap;
             const ytJsOutcome = await openYoutubeiMultiClientStream(videoId, {
                 preferOpusDirect,
@@ -1928,7 +2006,6 @@ async function openTrackStream(track, options = {}) {
     }
 
     // Tier 3 + Tier 4 in parallel: Invidious/Piped proxy edges + External Video-to-MP3 / Cobalt v10 converter
-    const canonicalWatchUrl = `https://www.youtube.com/watch?v=${videoId}`;
     if (Date.now() + 1200 < deadline) {
         const proxyBudget = Math.max(3000, deadline - Date.now());
         const proxyDeadline = Date.now() + proxyBudget;
@@ -1975,69 +2052,14 @@ async function openTrackStream(track, options = {}) {
         }
     }
 
-    // Tier 5: yt-dlp CLI fallback (if installed) with BotGuard PO token & cookies
-    const ytdlpCmd = resolveYtDlpBinary();
-    if (ytdlpCmd && Date.now() + 1500 < deadline) {
-        try {
-            const extractorArg = mintedPoToken
-                ? `youtube:player_client=mweb,web_embedded,android_vr;po_token=mweb.gvs+${mintedPoToken}`
-                : "youtube:player_client=android_vr,ios,tv_embedded,mweb";
-            const ytdlpArgs = [
-                "--extractor-args",
-                extractorArg,
-                "-f",
-                "bestaudio/best",
-                "-o",
-                "-",
-                "--no-playlist",
-                "--no-warnings",
-                "--quiet",
-            ];
-            const rawCookie = String(process.env.YOUTUBE_COOKIE || "").trim();
-            if (rawCookie) {
-                if ((rawCookie.endsWith(".txt") || rawCookie.startsWith("/") || rawCookie.startsWith("./")) && !rawCookie.includes(";")) {
-                    ytdlpArgs.push("--cookies", rawCookie);
-                } else if (!rawCookie.includes("\n")) {
-                    ytdlpArgs.push("--add-header", `Cookie:${rawCookie}`);
-                }
-            }
-            const proxyUrl = String(process.env.YOUTUBE_PROXY || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || "").trim();
-            if (proxyUrl && /^https?:\/\//i.test(proxyUrl)) {
-                ytdlpArgs.push("--proxy", proxyUrl);
-            }
-            ytdlpArgs.push(canonicalWatchUrl);
-
-            const proc = ChildProcess.spawn(ytdlpCmd, ytdlpArgs, {
-                windowsHide: true,
-                stdio: ["ignore", "pipe", "pipe"],
-            });
-            const inputStream = await waitForReadableFirstBytes(proc.stdout, Math.min(10000, Math.max(3500, deadline - Date.now())));
-            return {
-                inputStream,
-                directUrl: null,
-                alreadySeekedInSource: false,
-                cleanupExtras: () => {
-                    if (!proc.killed) {
-                        try {
-                            proc.kill("SIGKILL");
-                        } catch {
-                            // Ignore
-                        }
-                    }
-                },
-            };
-        } catch (err) {
-            errors.push(`yt-dlp: ${err?.message || err}`);
-        }
-    }
-
     if (errors.some((e) => /not a bot|login_required|sign in/i.test(e))) {
         markYoutubeBotFlagged();
     }
 
-    const dedupErrors = [...new Set(errors)].slice(0, 8).join(" | ") || (sawBotCheck ? "bot-check" : "stream timeout");
+    const hint = describeYtDlpFailure(errors);
+    const dedupErrors = [...new Set(errors)].slice(0, 4).join(" | ") || (sawBotCheck ? "bot-check" : "stream timeout");
     const ffmpegHint = hasFfmpeg ? "" : " [FFmpeg missing]";
-    throw new Error(`Unable to open YouTube audio stream${ffmpegHint} (${dedupErrors})`);
+    throw new Error(`Unable to open YouTube audio stream${ffmpegHint}: ${hint} [tried: ${dedupErrors}]`);
 }
 
 module.exports = {

@@ -87,6 +87,7 @@ npm start
 - **FFmpeg** (strongly recommended for seeking, 16 real-time audio filters, and AAC/MP3/MP4 playback — bundled optionally via `ffmpeg-static` or installed via system `apt` / `brew` / `pkg install ffmpeg`)
 - MongoDB **5+** ([MongoDB Community Download](https://www.mongodb.com/try/download/community)) or Cloud DB via `web-installer/`
 - Discord bot token ([Discord Developer Portal Guide](https://discordjs.guide/preparations/setting-up-a-bot-application.html))
+- **yt-dlp** (recommended for Direct mode — the bot auto-downloads it to `./bin/yt-dlp` on first run, or install it with `pip install -U yt-dlp` / `sudo apt install yt-dlp` / `pkg install yt-dlp`)
 - **Lavalink server + Java 17+** *(Optional — only needed if you set `LAVALINK_ENABLED=true`)*
 
 ## `🎛️` Command Overview
@@ -156,6 +157,13 @@ Create a `.env` file from `.env.example`.
 
 | Key                    | Default | Purpose                                                                             |
 | ---------------------- | ------- | ----------------------------------------------------------------------------------- |
+| `YTDLP_PATH`           | -       | Explicit yt-dlp binary path (auto-detected / auto-downloaded to `./bin/yt-dlp`)     |
+| `YTDLP_AUTO_INSTALL`   | `true`  | Download the official yt-dlp binary automatically when it is missing               |
+| `YTDLP_COOKIES_FILE`   | -       | **Recommended on VPS**: Netscape `cookies.txt` used by yt-dlp to clear bot checks   |
+| `YTDLP_COOKIES`        | -       | Raw Netscape cookie text (or its base64) written to `./data/yt-dlp-cookies.txt`     |
+| `YTDLP_PLAYER_CLIENTS` | `tv,android_vr,web_embedded,mweb` | YouTube player clients tried by yt-dlp                    |
+| `YTDLP_PROXY`          | -       | HTTP/HTTPS/SOCKS proxy used by yt-dlp (falls back to `YOUTUBE_PROXY`)               |
+| `YTDLP_EXTRA_ARGS`     | -       | Extra yt-dlp CLI flags (e.g. a PO-token provider extractor-args string)             |
 | `YOUTUBE_COOKIE`       | -       | Optional YouTube cookie header string or Netscape `cookies.txt` path                |
 | `YOUTUBE_PROXY`        | -       | Optional HTTP/HTTPS proxy URL if your hosting VPS IP triggers YouTube bot checks   |
 | `COBALT_API_URL`       | -       | Optional self-hosted or authorized Cobalt v10 instance URL for audio conversion     |
@@ -284,6 +292,12 @@ For stage channels, also allow:
 
 - **Bot offline**: verify `TOKEN` and intents in Discord Developer Portal
 - **No music playback / filters unavailable**: ensure `ffmpeg` is installed (`ffmpeg -version`), or if `LAVALINK_ENABLED=true`, verify Lavalink host/port/password/driver and Java/Lavalink logs
+- **`Sign in to confirm you're not a bot` / `Unable to open YouTube audio stream`**: YouTube blocks datacenter/VPS IPs. Fix it (in order):
+  1. `pip install -U yt-dlp` (or let the bot auto-install it), then restart — yt-dlp is the primary extractor and rotates player clients automatically.
+  2. Export a `cookies.txt` from a throwaway YouTube account (browser extension "Get cookies.txt"), put it on the server, and set `YTDLP_COOKIES_FILE=/path/cookies.txt`.
+  3. Use a residential/mobile proxy: `YTDLP_PROXY=http://user:pass@host:port` (or `YOUTUBE_PROXY`).
+  4. Prefer open sources that never bot-check: `DEFAULT_SEARCH_ENGINE = soundcloud` (or `audius`). `/play` also falls back to SoundCloud/Audius mirrors automatically when YouTube fails.
+- **`yt-dlp is not installed`**: run `pip install -U yt-dlp` (Termux: `pkg install python && pip install -U yt-dlp`), or check that `./bin/yt-dlp` exists and is executable.
 - **Autoplay not working**: autoplay currently depends on YouTube track context
 - **Leaves VC too quickly**: increase `LEAVE_TIMEOUT` or configure automatic 24/7
 - **No DB persistence**: verify `MONGO_URI` connectivity
