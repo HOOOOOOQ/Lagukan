@@ -89,12 +89,25 @@ function resolveYtDlpBinary(force = false) {
     }
 
     const candidates = [];
-    if (process.env.YTDLP_PATH) {
-        candidates.push(process.env.YTDLP_PATH.trim());
+    for (const envName of ["YTDLP_PATH", "YTDLP_BIN", "YT_DLP_PATH"]) {
+        const raw = String(process.env[envName] || "").trim();
+        if (raw) candidates.push(raw);
     }
-    candidates.push("yt-dlp", "yt-dlp_linux", "yt-dlp.exe");
+    const exe = process.platform === "win32" ? ".exe" : "";
+    const repoRoot = require("path").resolve(__dirname, "..", "..", "..");
+    candidates.push(
+        require("path").join(repoRoot, "bin", `yt-dlp${exe}`),
+        require("path").join(require("os").homedir(), "bin", `yt-dlp${exe}`),
+        require("path").join(require("os").homedir(), ".local", "bin", `yt-dlp${exe}`),
+        require("path").join(repoRoot, "node_modules", ".bin", `yt-dlp${exe}`),
+        "yt-dlp",
+        `yt-dlp${exe}`,
+        "yt-dlp_linux",
+        "yt-dlp_linux_aarch64",
+        "yt-dlp_linux_armv7l",
+    );
 
-    for (const cmd of candidates) {
+    for (const cmd of [...new Set(candidates)]) {
         if (checkExecutable(cmd, "--version")) {
             cachedYtDlpCommand = cmd;
             return cmd;
@@ -481,6 +494,7 @@ async function createPlayableAudioResource({
 module.exports = {
     FILTER_PRESETS,
     EQ_BAND_FREQUENCIES,
+    checkExecutable,
     resolveFfmpegBinary,
     resolveYtDlpBinary,
     buildFfmpegFilterArgs,

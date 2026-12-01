@@ -4,6 +4,7 @@ const { Rainlink, Library } = require("rainlink");
 const config = require("../settings/config.js");
 const { DirectRainlinkManager } = require("../functions/directAudio/directManager.js");
 const { resolveFfmpegBinary, resolveYtDlpBinary } = require("../functions/directAudio/audioPipeline.js");
+const { ensureYtDlpBinary, logYtDlpStatus } = require("../functions/directAudio/ytdlpEngine.js");
 const { initializeNodeHealthManager } = require("../functions/nodeHealthManager.js");
 const Logger = require("../utils/logger");
 
@@ -93,6 +94,19 @@ class LagukanClient extends Client {
                 Logger.warn(
                     "[AudioEngine] FFmpeg binary not detected. Installing FFmpeg (`pkg install ffmpeg` on Termux or `apt install ffmpeg` on Linux) is strongly recommended for seeking, audio filters, and MP4/AAC/MP3 playback.",
                 );
+            }
+
+            if (ytdlpPath) {
+                logYtDlpStatus();
+            } else {
+                Logger.warn(
+                    "[AudioEngine] yt-dlp belum terpasang. Bot akan mencoba mengunduh binary resmi secara otomatis; jika gagal jalankan `pip install -U yt-dlp`.",
+                );
+                ensureYtDlpBinary()
+                    .then((installed) => {
+                        if (installed) logYtDlpStatus();
+                    })
+                    .catch(() => {});
             }
         }
 

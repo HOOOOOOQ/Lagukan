@@ -663,14 +663,18 @@ class DirectPlayer {
                 if (failedIsYt && cand.source !== "youtube" && cand.source !== "youtubeMusic") {
                     score += 18;
                 }
-                if (score >= 10) {
+                // Keep weak matches too: when every strong candidate fails we still prefer
+                // playing *something* over dropping the track with an error.
+                if (score >= 0) {
                     candidates.push({ cand, score });
                 }
             }
         }
 
         candidates.sort((a, b) => b.score - a.score);
-        for (const { cand } of candidates.slice(0, 5)) {
+        const strongCandidates = candidates.filter((item) => item.score >= 10);
+        const attempts = strongCandidates.length > 0 ? strongCandidates : candidates.slice(0, 3);
+        for (const { cand } of attempts.slice(0, 5)) {
             if (generation !== this._playbackGeneration || this.state === STATE_DESTROYED || this.sudoDestroy) {
                 return null;
             }

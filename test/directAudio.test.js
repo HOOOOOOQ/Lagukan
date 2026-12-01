@@ -3,6 +3,10 @@ const EventEmitter = require("node:events");
 const { PassThrough, Readable } = require("node:stream");
 const test = require("node:test");
 
+// Keep the Direct-audio suite hermetic: never probe, download, or run a real yt-dlp binary.
+process.env.YTDLP_DISABLED = "true";
+process.env.YTDLP_AUTO_INSTALL = "false";
+
 const { AudioPlayerStatus, VoiceConnectionStatus, generateDependencyReport } = require("@discordjs/voice");
 const { Rainlink, RainlinkTrack } = require("rainlink");
 
